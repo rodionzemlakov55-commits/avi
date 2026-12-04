@@ -1,0 +1,35 @@
+environment: test  # test или prod
+
+logging:
+  log_path: "data/bot.log"
+
+detector:
+  interval_sec: 600
+
+postgres:
+  min_pool_size: 5
+  max_pool_size: 20
+
+redis:
+  db: 0
+
+cryptopay:
+  testnet_url: "https://testnet-pay.crypt.bot/api"
+  mainnet_url: "https://pay.crypt.bot/api"
+  pending_payment_ttl: 1800
+
+subscription:
+  plans:
+    400: 1
+    700: 3
+    1200: 6
+
+bot:
+  username: "wparser_avito_bot"
+monitor:
+  check_interval_sec: 600
+  scrape_timeout_sec: 90
+  min_age_sec: 1200
+  seen_limit: 200
+  search_pause_sec: 20
+  rate_limit_backoff_sec: 600
