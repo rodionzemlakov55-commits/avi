@@ -1,8 +1,5 @@
 aiogram
 asyncpg
-avito-sdk
-curl-cffi
 httpx
 PyYAML
 python-dotenv
-browser-cookie3
