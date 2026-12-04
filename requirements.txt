@@ -1,5 +1,8 @@
-aiogram
-asyncpg
-httpx
-PyYAML
-python-dotenv
+aiogram==3.32.0
+asyncpg==0.32.0
+avito-sdk==0.4.1
+curl-cffi==0.17.0
+httpx==0.28.1
+PyYAML==6.0.3
+python-dotenv==1.2.4
+browser-cookie3==0.20.1
