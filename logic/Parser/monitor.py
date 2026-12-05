@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import datetime, timezone
-
+import random
 from aiogram import Bot
 from avito_sdk import AdsFilter, AsyncAvitoClient
 from .cookies import _setup_auto_masking
