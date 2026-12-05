@@ -16,8 +16,8 @@ from avito_sdk import AsyncAvitoClient
 from system.Logger import get_logger
 
 log = get_logger(__name__)
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-COOKIES_FILE = _PROJECT_ROOT / "data" / "cookies.json
+BASE_DIR = Path(__file__).parent
+COOKIES_FILE = BASE_DIR / "cookies.json
 
 
 def _load_cookies_from_file() -> dict:
