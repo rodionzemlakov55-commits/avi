@@ -2,7 +2,8 @@
 
 import asyncio
 from datetime import datetime, timezone
-
+import json
+from pathlib import Path
 from curl_cffi import requests as cffi_requests
 
 try:
@@ -15,6 +16,28 @@ from avito_sdk import AsyncAvitoClient
 from system.Logger import get_logger
 
 log = get_logger(__name__)
+COOKIES_FILE = Path("data/cookies.json")
+
+
+def _load_cookies_from_file() -> dict:
+    """Читает cookies из data/cookies.json (формат Cookie-Editor)."""
+    if not COOKIES_FILE.exists():
+        return {}
+    try:
+        data = json.loads(COOKIES_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    # формат Cookie-Editor: список словарей
+    if isinstance(data, list):
+        return {
+            c["name"]: c["value"]
+            for c in data
+            if isinstance(c, dict) and "name" in c and "value" in c
+        }
+    # если вдруг уже словарь
+    if isinstance(data, dict):
+        return data
+    return {}
 
 # Заголовки должны соответствовать Android Chrome 124.
 HEADERS = {
@@ -67,6 +90,16 @@ def _get_fresh_cookies() -> dict:
 
 def _setup_auto_masking(client: AsyncAvitoClient) -> None:
     """Настраивает автоматическую маскировку поверх SDK."""
+    file_cookies = _load_cookies_from_file()
+    if file_cookies:
+        log.info("monitor: cookies из файла: %d шт.", len(file_cookies))
+        # прокидываем в transport клиента
+        try:
+            client.transport.cookies = file_cookies
+        except Exception:
+            log.exception("monitor: не удалось установить cookies из файла")
+    else:
+        log.warning("monitor: data/cookies.json не найден — буду пробовать browser_cookie3")
     
     # Получаем cookies один раз при старте
     cookies = _get_fresh_cookies()
