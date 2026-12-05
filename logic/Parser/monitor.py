@@ -110,7 +110,7 @@ def _is_rate_limited(exc: BaseException) -> bool:
     # явный статус, если вдруг появится в будущем SDK
     cause = exc.__cause__ or exc
     status = getattr(cause, "status", None) or getattr(cause, "status_code", None)
-    if status == 429 or status ==439:
+    if status == 429 or status ==439 or status==403:
         return True
 
     text = f"{exc} {cause}".lower()
@@ -253,7 +253,16 @@ async def _process_search(
             continue
 
         if _date(item) is None:
-            await client.enrich_item(item)
+            # ПРАКТИЧЕСКОЕ РЕШЕНИЕ: Человеческая пауза перед запросом к API
+            await asyncio.sleep(random.uniform(2.5, 5.5))
+            
+            try:
+                await client.enrich_item(item)
+            except Exception as enrich_exc:
+                if _is_rate_limited(enrich_exc) or "403" in str(enrich_exc):
+                    log.warning("monitor: enrich_item заблокирован (403/429). Пропускаем.")
+                    continue
+                raise
 
             if _date(item) is not None:
                 enriched_dates += 1
