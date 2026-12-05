@@ -90,51 +90,44 @@ def _get_fresh_cookies() -> dict:
 
 def _setup_auto_masking(client: AsyncAvitoClient) -> None:
     """Настраивает автоматическую маскировку поверх SDK."""
+    # 1) Приоритет — cookies из файла (экспорт из Chrome)
     file_cookies = _load_cookies_from_file()
     if file_cookies:
-        log.info("monitor: cookies из файла: %d шт.", len(file_cookies))
-        # прокидываем в transport клиента
-        try:
-            client.transport.cookies = file_cookies
-        except Exception:
-            log.exception("monitor: не удалось установить cookies из файла")
+        cookies = file_cookies
+        log.info("monitor: cookies из файла: %d шт.", len(cookies))
     else:
-        log.warning("monitor: data/cookies.json не найден — буду пробовать browser_cookie3")
-    
-    # Получаем cookies один раз при старте
-    cookies = _get_fresh_cookies()
-    
+        # 2) Fallback — browser_cookie3 / curl_cffi
+        log.warning("monitor: data/cookies.json не найден — пробую browser_cookie3/curl_cffi")
+        cookies = _get_fresh_cookies()
+
     if not cookies:
         log.warning("monitor: cookies не получены, работаем без них")
         return
-    
-    # Преобразуем cookies в строку для заголовков
-    cookie_string = "; ".join([f"{k}={v}" for k, v in cookies.items()])
-    
+
+    # Прокидываем в transport (на случай, если SDK умеет)
+    try:
+        client.transport.cookies = cookies
+    except Exception:
+        log.debug("monitor: transport.cookies не поддерживается, используем заголовок")
+
+    cookie_string = "; ".join(f"{k}={v}" for k, v in cookies.items())
+
     # Модифицируем transport SDK, чтобы он добавлял cookies в каждый запрос
     original_request = client.transport.request
 
     async def request_with_cookies(method, url, headers=None, **kwargs):
         if headers is None:
             headers = {}
-        
-        # Добавляем cookies, если их нет в заголовках
         if "Cookie" not in headers and cookie_string:
             headers["Cookie"] = cookie_string
-        
-        # Добавляем остальные заголовки из HEADERS, если их нет
         for key, value in HEADERS.items():
             if key not in headers and key != "Cookie":
                 headers[key] = value
-        
         return await original_request(method, url, headers=headers, **kwargs)
 
     client.transport.request = request_with_cookies
-    
-    log.info(
-        "monitor: авто-маскировка включена, cookies: %s шт.",
-        len(cookies)
-    )
+
+    log.info("monitor: авто-маскировка включена, cookies: %s шт.", len(cookies))
 
 
 # Пример использования (для теста)
