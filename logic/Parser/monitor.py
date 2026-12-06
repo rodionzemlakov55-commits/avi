@@ -1,7 +1,9 @@
 """Упрощённый мониторинг Avito для MVP. Схему PostgreSQL не меняет."""
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+import random
+
 from aiogram import Bot
 from avito_sdk import AdsFilter, AsyncAvitoClient
 from .cookies import _setup_auto_masking
@@ -17,7 +19,6 @@ from system.conf.CONFIG import (
     MONITOR_SEARCH_PAUSE_SEC,
     MONITOR_SEEN_LIMIT,
 )
-import random
 
 log = get_logger(__name__)
 
@@ -27,6 +28,14 @@ MIN_AGE_SEC            = MONITOR_MIN_AGE_SEC
 SEEN_LIMIT             = MONITOR_SEEN_LIMIT
 SEARCH_PAUSE_SEC       = MONITOR_SEARCH_PAUSE_SEC
 RATE_LIMIT_BACKOFF_SEC = MONITOR_RATE_LIMIT_BACKOFF_SEC
+
+# --- Настройки смены прокси ---
+PROXY_POOL_SIZE              = 5      # максимум прокси из БД
+PROXY_COOLDOWN_MINUTES       = 30     # сколько минут прокси «сгоревший» после 403
+MAX_PROXY_SWITCHES_PER_SEARCH = 3     # защита от бесконечного цикла
+
+# In-memory cooldown: {proxy_url: until_datetime}
+_proxy_cooldown: dict[str, datetime] = {}
 
 # Заголовки должны соответствовать Android Chrome 124.
 HEADERS = {
@@ -46,9 +55,16 @@ HEADERS = {
 }
 
 # Временное состояние в RAM.
-# После перезапуска первый проход будет базовым.
 _last_check: dict[int, datetime] = {}
 _seen: dict[int, set[str]] = {}
+
+
+class _ProxyBurned(Exception):
+    """Сигнал наверх: текущий прокси получил 403, нужен новый."""
+
+    def __init__(self, proxy: str | None):
+        self.proxy = proxy
+        super().__init__(f"proxy burned: {proxy}")
 
 
 def _set_headers(client: AsyncAvitoClient) -> None:
@@ -72,8 +88,46 @@ def _set_headers(client: AsyncAvitoClient) -> None:
             "curl_cffi отсутствует: TLS-отпечаток Chrome 124 недоступен"
         )
     else:
-        client.transport.impersonate = "auto"
+        client.transport.impersonate = "chrome124"
         log.info("monitor: TLS-отпечаток chrome124 применён")
+
+
+def _burn_proxy(proxy: str | None) -> None:
+    if not proxy:
+        return
+    until = datetime.now(timezone.utc) + timedelta(minutes=PROXY_COOLDOWN_MINUTES)
+    _proxy_cooldown[proxy] = until
+    log.warning(
+        "monitor: прокси %s в cooldown до %s (403)",
+        proxy,
+        until.strftime("%H:%M:%S"),
+    )
+
+
+def _is_proxy_burned(proxy: str) -> bool:
+    until = _proxy_cooldown.get(proxy)
+    if until is None:
+        return False
+    if datetime.now(timezone.utc) >= until:
+        _proxy_cooldown.pop(proxy, None)
+        return False
+    return True
+
+
+def _status_of(exc: BaseException) -> int | None:
+    """Достаёт HTTP-статус из исключения SDK, если он есть."""
+    cause = exc.__cause__ or exc
+    for attr in ("status", "status_code", "code"):
+        val = getattr(cause, attr, None)
+        if isinstance(val, int):
+            return val
+
+    text = f"{exc} {cause}".lower()
+    if "403" in text:
+        return 403
+    if "429" in text or "439" in text:
+        return 429
+    return None
 
 
 def _id(item) -> str:
@@ -100,6 +154,7 @@ def _remember(search_id: int, item_id: str) -> None:
     if len(ids) > SEEN_LIMIT:
         ids.pop()
 
+
 def _is_rate_limited(exc: BaseException) -> bool:
     """429 от avito-sdk.
 
@@ -107,17 +162,20 @@ def _is_rate_limited(exc: BaseException) -> bool:
     Ни в тексте, ни в __cause__ нет надёжного .status == 429,
     поэтому считаем любую такую ошибку rate-limit'ом.
     """
-    # явный статус, если вдруг появится в будущем SDK
     cause = exc.__cause__ or exc
     status = getattr(cause, "status", None) or getattr(cause, "status_code", None)
-    if status == 429 or status ==439:
+    if status == 429 or status == 439:
         return True
 
     text = f"{exc} {cause}".lower()
-    if "429" in text or "439" in text or "rate limited" in text or "too many requests" in text:
+    if (
+        "429" in text
+        or "439" in text
+        or "rate limited" in text
+        or "too many requests" in text
+    ):
         return True
 
-    # главный маркер: RuntimeError от avito_sdk.http.request
     if isinstance(exc, RuntimeError) and "attempts" in text:
         return True
 
@@ -130,35 +188,40 @@ async def _active_searches() -> list[dict]:
 
 
 async def _pick_proxy() -> str | None:
-    """Берёт первый свободный прокси из БД, если он есть.
+    """Берёт из БД прокси, который НЕ в cooldown.
 
-    Пока прокси в БД нет — работаем со своего IP.
-    Формат строки, которую ждёт AsyncAvitoClient, сверяй по доке SDK
-    (обычно 'http://user:pass@host:port').
+    Если все в cooldown — возвращает None (вызывающий ждёт).
     """
     try:
-        proxies = await porster.get_free_proxies(limit=1)
+        proxies = await porster.get_free_proxies(limit=PROXY_POOL_SIZE)
     except Exception:
         log.exception("monitor: не удалось прочитать proxies из БД")
         return None
 
-    if proxies:
-        log.info("monitor: использую прокси из БД")
-        return proxies[0]
+    if not proxies:
+        log.warning("monitor: прокси в БД нет — работаю со своего IP")
+        return None
 
-    log.warning(
-        "monitor: прокси в БД нет — работаю со своего IP, жди 429"
-    )
-    return None
+    alive = [p for p in proxies if not _is_proxy_burned(p)]
 
+    if not alive:
+        log.warning(
+            "monitor: все %s прокси в cooldown, жду",
+            len(proxies),
+        )
+        return None
+
+    chosen = random.choice(alive)
+    log.info("monitor: использую прокси из БД (%s)", chosen)
+    return chosen
 
 
 async def _process_search(
     bot: Bot,
     client: AsyncAvitoClient,
     row: dict,
+    proxy: str | None,
 ) -> None:
-
     search_id = int(row["search_id"])
     tg_id = int(row["tg_id"])
     url = str(row["url"] or "").strip()
@@ -170,7 +233,7 @@ async def _process_search(
         )
         return
 
-    # Один запрос Avito для одного поиска.
+    # --- SCRAPE ---
     try:
         items = await asyncio.wait_for(
             client.scrape_page_items(url),
@@ -179,6 +242,16 @@ async def _process_search(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        status = _status_of(exc)
+
+        if status == 403:
+            log.warning(
+                "monitor: 403 на scrape поиска %s — меняю прокси",
+                search_id,
+            )
+            _burn_proxy(proxy)
+            raise _ProxyBurned(proxy)
+
         if _is_rate_limited(exc):
             log.warning(
                 "monitor: 429 на поиске %s — пауза %s сек",
@@ -187,12 +260,13 @@ async def _process_search(
             )
             await asyncio.sleep(RATE_LIMIT_BACKOFF_SEC)
             return
+
         raise
 
     now = datetime.now(timezone.utc)
     checkpoint = _last_check.get(search_id)
 
-    # ПЕРВЫЙ ПРОХОД: тестируем отправку первого объявления администраторам.
+    # --- ПЕРВЫЙ ПРОХОД: тест админам + запоминание ---
     if checkpoint is None:
         if items:
             test_item = items[0]
@@ -205,11 +279,7 @@ async def _process_search(
                 )
 
                 for admin_id in ADMIN_IDS:
-                    success = await send_new_item(
-                        bot,
-                        admin_id,
-                        test_item,
-                    )
+                    success = await send_new_item(bot, admin_id, test_item)
 
                     if success:
                         log.info(
@@ -224,7 +294,6 @@ async def _process_search(
                             admin_id,
                         )
 
-        # Запоминаем все объявления.
         for item in items:
             item_id = _id(item)
             if item_id:
@@ -239,13 +308,13 @@ async def _process_search(
         )
         return
 
+    # --- ENRICH ---
     age_window = max(
         MIN_AGE_SEC,
         int((now - checkpoint).total_seconds()) + 120,
     )
     seen_ids = _seen.get(search_id, set())
     enriched_dates = 0
-
     enrich_blocked = False
 
     for item in items:
@@ -264,14 +333,29 @@ async def _process_search(
             try:
                 await client.enrich_item(item)
             except Exception as enrich_exc:
+                status = _status_of(enrich_exc)
+
+                if status == 403:
+                    # 403 на enrich — прокси сгорел, но поиск НЕ прерываем:
+                    # уже полученные items важнее одной даты.
+                    log.warning(
+                        "monitor: 403 на enrich поиска %s — "
+                        "помечаю прокси сгоревшим, enrich до след. цикла",
+                        search_id,
+                    )
+                    _burn_proxy(proxy)
+                    enrich_blocked = True
+                    continue
+
                 if _is_rate_limited(enrich_exc):
                     log.warning(
-                        "monitor: enrich 429/403 на поиске %s — "
+                        "monitor: 429 на enrich поиска %s — "
                         "прекращаю enrich до след. цикла",
                         search_id,
                     )
                     enrich_blocked = True
                     continue
+
                 raise
 
             if _date(item) is not None:
@@ -283,15 +367,15 @@ async def _process_search(
             search_id,
             enriched_dates,
         )
+
+    # --- ФИЛЬТРАЦИЯ ---
     recent = AdsFilter(max_age=age_window).apply(items)
 
     candidates = []
     candidate_ids = set()
     missing_dates = 0
 
-    #seen_ids = _seen.get(search_id, set())
-
-    # Находим позицию первого уже известного объявления.
+    # Мёртвый код оставлен по просьбе — не используется
     first_seen_index = next(
         (
             index
@@ -311,14 +395,12 @@ async def _process_search(
         if item_id in candidate_ids:
             continue
 
-        # Если дата есть — используем её.
         if published is not None:
             if published > checkpoint:
                 candidates.append((item_id, item))
                 candidate_ids.add(item_id)
             continue
 
-        # Если даты нет — проверяем позицию в выдаче.
         missing_dates += 1
         continue
 
@@ -330,17 +412,15 @@ async def _process_search(
             search_id,
         )
 
-    # Отправка объявлений строго по одному.
+    # --- ОТПРАВКА ---
     all_ok = True
 
     for item_id, item in candidates:
 
         if not await send_new_item(bot, tg_id, item):
-            # Не повторяем неудачную отправку каждый цикл.
             _remember(search_id, item_id)
             continue
 
-        # Сохраняем историю после успешной отправки.
         try:
             await porster.create_notification(
                 search_id=search_id,
@@ -358,13 +438,11 @@ async def _process_search(
 
         except Exception:
             all_ok = False
-
             log.exception(
                 "monitor: объявление %s отправлено, но не сохранено в БД",
                 item_id,
             )
 
-    # Двигаем контрольную точку после обработки.
     if all_ok:
         _last_check[search_id] = now
 
@@ -376,53 +454,98 @@ async def _process_search(
         )
 
 
-
 async def monitor_loop(bot: Bot) -> None:
     """Фоновый цикл. Вызывается из run.py как monitor_loop(bot)."""
 
     log.info(
-        "monitor: запущен, интервал %s сек., пауза между поисками %s сек.",
+        "monitor: запущен, интервал %s сек., пауза между поисками %s сек., "
+        "пул прокси: %s, cooldown: %s мин.",
         CHECK_INTERVAL_SEC,
         SEARCH_PAUSE_SEC,
+        PROXY_POOL_SIZE,
+        PROXY_COOLDOWN_MINUTES,
     )
 
     while True:
         try:
             searches = await _active_searches()
 
-            if searches:
+            if not searches:
+                log.debug("monitor: активных поисков нет")
+                await asyncio.sleep(CHECK_INTERVAL_SEC)
+                continue
+
+            i = 0
+            switches_for_current = 0
+
+            while i < len(searches):
                 proxy = await _pick_proxy()
 
-                async with AsyncAvitoClient(
-                    proxy=proxy,
-                    timeout=25,
-                    max_retries=2,
-                    tracker_db=None,
-                    enable_tracking=False,
-                ) as client:
-                    _setup_auto_masking(client)
+                if proxy is None and _proxy_cooldown:
+                    log.warning("monitor: нет живых прокси, жду 60 сек")
+                    await asyncio.sleep(60)
+                    continue
 
-                    # Важно: последовательная обработка.
-                    # Никакого asyncio.gather для ссылок.
-                    for i, row in enumerate(searches):
-                        try:
-                            await _process_search(bot, client, row)
+                burned = False
 
-                        except asyncio.CancelledError:
-                            raise
+                try:
+                    async with AsyncAvitoClient(
+                        proxy=proxy,
+                        timeout=25,
+                        max_retries=2,
+                        tracker_db=None,
+                        enable_tracking=False,
+                    ) as client:
+                        _setup_auto_masking(client)
 
-                        except Exception:
-                            log.exception(
-                                "monitor: ошибка поиска %s",
-                                row["search_id"],
-                            )
+                        while i < len(searches):
+                            row = searches[i]
 
-                        # Пауза между поисками, кроме последнего.
-                        if i < len(searches) - 1:
-                            await asyncio.sleep(SEARCH_PAUSE_SEC)
+                            try:
+                                await _process_search(bot, client, row, proxy)
 
-            else:
-                log.debug("monitor: активных поисков нет")
+                            except _ProxyBurned:
+                                burned = True
+                                break
+
+                            except asyncio.CancelledError:
+                                raise
+
+                            except Exception:
+                                log.exception(
+                                    "monitor: ошибка поиска %s",
+                                    row["search_id"],
+                                )
+
+                            i += 1
+                            switches_for_current = 0
+
+                            if i < len(searches):
+                                await asyncio.sleep(SEARCH_PAUSE_SEC)
+
+                except _ProxyBurned:
+                    burned = True
+
+                if burned:
+                    switches_for_current += 1
+
+                    if switches_for_current >= MAX_PROXY_SWITCHES_PER_SEARCH:
+                        log.error(
+                            "monitor: поиск %s — %s прокси подряд сгорели, "
+                            "пропускаю поиск",
+                            searches[i]["search_id"],
+                            switches_for_current,
+                        )
+                        i += 1
+                        switches_for_current = 0
+                    else:
+                        log.warning(
+                            "monitor: меняю прокси для поиска %s (попытка %s/%s)",
+                            searches[i]["search_id"],
+                            switches_for_current,
+                            MAX_PROXY_SWITCHES_PER_SEARCH,
+                        )
+                    # i не увеличиваем — повторяем тот же поиск с новым прокси
 
         except asyncio.CancelledError:
             log.info("monitor: остановлен")
