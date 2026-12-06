@@ -2,7 +2,6 @@
 
 import asyncio
 from datetime import datetime, timezone
-from urllib.parse import urlparse          # <-- ДОБАВИТЬ ЭТУ СТРОКУ
 from aiogram import Bot
 from avito_sdk import AdsFilter, AsyncAvitoClient
 from .cookies import _setup_auto_masking
