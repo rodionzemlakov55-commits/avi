@@ -17,6 +17,7 @@ from system.conf.CONFIG import (
     MONITOR_SEARCH_PAUSE_SEC,
     MONITOR_SEEN_LIMIT,
 )
+import random
 
 log = get_logger(__name__)
 
@@ -245,6 +246,8 @@ async def _process_search(
     seen_ids = _seen.get(search_id, set())
     enriched_dates = 0
 
+    enrich_blocked = False
+
     for item in items:
         item_id = _id(item)
 
@@ -252,7 +255,24 @@ async def _process_search(
             continue
 
         if _date(item) is None:
-            await client.enrich_item(item)
+            if enrich_blocked:
+                continue
+
+            # Пауза перед КАЖДЫМ enrich — API карточек самый чувствительный
+            await asyncio.sleep(random.uniform(2.5, 5.5))
+
+            try:
+                await client.enrich_item(item)
+            except Exception as enrich_exc:
+                if _is_rate_limited(enrich_exc):
+                    log.warning(
+                        "monitor: enrich 429/403 на поиске %s — "
+                        "прекращаю enrich до след. цикла",
+                        search_id,
+                    )
+                    enrich_blocked = True
+                    continue
+                raise
 
             if _date(item) is not None:
                 enriched_dates += 1
