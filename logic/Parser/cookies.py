@@ -1,4 +1,5 @@
 """Автоматическая маскировка для avito_sdk через curl_cffi."""
+from urllib.parse import urlparse          # <-- ДОБАВИТЬ ЭТУ СТРОКУ
 
 import asyncio
 from datetime import datetime, timezone
