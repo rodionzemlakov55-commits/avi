@@ -1,6 +1,6 @@
 aiogram
 asyncpg==0.32.0
-avito-sdk==0.4.1
+avito-sdk==0.4.10
 curl-cffi==0.17.0
 httpx==0.28.1
 PyYAML==6.0.3
