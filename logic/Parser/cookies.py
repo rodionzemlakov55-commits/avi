@@ -19,25 +19,37 @@ log = get_logger(__name__)
 BASE_DIR = Path(__file__).parent
 COOKIES_FILE = BASE_DIR / "cookies.json"
 
-
 def _load_cookies_from_file() -> dict:
-    """Читает cookies из data/cookies.json (формат Cookie-Editor)."""
+    """Читает cookies из data/cookies.json.
+
+    Поддерживает три формата:
+      1) Cookie-Editor:            [{"name": "...", "value": "..."}, ...]
+      2) Обёртка с меткой времени: {"saved_at": <ts>, "cookies": {...}}
+      3) Плоский словарь:          {"name1": "val1", "name2": "val2", ...}
+    """
     if not COOKIES_FILE.exists():
         return {}
     try:
         data = json.loads(COOKIES_FILE.read_text(encoding="utf-8"))
     except Exception:
         return {}
-    # формат Cookie-Editor: список словарей
+
+    # (2) обёртка {"saved_at": ..., "cookies": ...} — раскрываем
+    if isinstance(data, dict) and "cookies" in data and isinstance(data["cookies"], (dict, list)):
+        data = data["cookies"]
+
+    # (1) Cookie-Editor: список словарей
     if isinstance(data, list):
         return {
             c["name"]: c["value"]
             for c in data
             if isinstance(c, dict) and "name" in c and "value" in c
         }
-    # если вдруг уже словарь
+
+    # (3) плоский словарь (сюда же попадает развёрнутый "cookies")
     if isinstance(data, dict):
-        return data
+        return {k: v for k, v in data.items() if isinstance(v, (str, int, float))}
+
     return {}
 
 # Заголовки должны соответствовать Android Chrome 124.
