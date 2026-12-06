@@ -70,83 +70,169 @@ HEADERS = {
 }
 
 
-def _get_fresh_cookies() -> dict:
-    """Получает свежие cookies из браузера или через curl_cffi."""
-    
-    # Способ 1: Пытаемся взять из локального браузера
+def _cookie_matches(cookie_domain: str, request_host: str) -> bool:
+    """Подходит ли cookie с данным domain к хосту запроса.
+
+    .avito.ru  → m.avito.ru, www.avito.ru, api.avito.ru (поддомены)
+    m.avito.ru → только m.avito.ru (host-only)
+    """
+    if not cookie_domain:
+        return True
+
+    d = cookie_domain.lstrip(".").lower()
+    h = request_host.lower()
+
+    if cookie_domain.startswith("."):
+        return h == d or h.endswith("." + d)
+
+    return h == d
+
+
+def _load_cookies_from_file() -> list[dict]:
+    """Читает cookies из cookies.json, СОХРАНЯЯ domain и path.
+
+    Поддерживает форматы:
+      1) Cookie-Editor: [{"name","value","domain","path",...}, ...]
+      2) {"saved_at": ..., "cookies": [...] или {...}}
+      3) Плоский словарь {"name": "value"} — domain по умолчанию ".avito.ru"
+    """
+    if not COOKIES_FILE.exists():
+        return []
+
+    try:
+        data = json.loads(COOKIES_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+    # (2) обёртка {"saved_at": ..., "cookies": ...}
+    if isinstance(data, dict) and "cookies" in data and isinstance(data["cookies"], (dict, list)):
+        data = data["cookies"]
+
+    # (1) Cookie-Editor: список словарей с domain/path
+    if isinstance(data, list):
+        result = []
+        for c in data:
+            if not (isinstance(c, dict) and "name" in c and "value" in c):
+                continue
+            result.append({
+                "name": c["name"],
+                "value": c["value"],
+                "domain": c.get("domain") or ".avito.ru",
+                "path": c.get("path") or "/",
+            })
+        return result
+
+    # (3) плоский словарь — domain неизвестен, ставим .avito.ru
+    if isinstance(data, dict):
+        return [
+            {"name": k, "value": str(v), "domain": ".avito.ru", "path": "/"}
+            for k, v in data.items()
+            if isinstance(v, (str, int, float))
+        ]
+
+    return []
+
+
+def _get_fresh_cookies() -> list[dict]:
+    """Получает свежие cookies из браузера или через curl_cffi.
+
+    Возвращает список с domain/path (как _load_cookies_from_file).
+    """
+    # Способ 1: локальный браузер — CookieJar, у него есть .domain/.path
     if HAS_BROWSER_COOKIE3:
         try:
-            cj = browser_cookie3.chrome(domain_name='avito.ru')
-            cookies = {c.name: c.value for c in cj}
-            if cookies:
-                log.info("monitor: cookies получены из локального браузера (%s шт.)", len(cookies))
-                return cookies
+            cj = browser_cookie3.chrome(domain_name="avito.ru")
+            result = [
+                {
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain or ".avito.ru",
+                    "path": c.path or "/",
+                }
+                for c in cj
+            ]
+            if result:
+                log.info("monitor: cookies из браузера (%s шт.)", len(result))
+                return result
         except Exception as e:
-            log.warning(f"Не удалось прочитать cookies из браузера: {e}")
-    
-    # Способ 2: Делаем запрос через curl_cffi для получения базовых cookies
+            log.warning("Не удалось прочитать cookies из браузера: %s", e)
+
+    # Способ 2: curl_cffi — session.cookies.jar
     try:
         session = cffi_requests.Session(impersonate="chrome124")
-        response = session.get("https://m.avito.ru/", timeout=10, headers=HEADERS)
-        cookies = dict(session.cookies)
-        
-        if cookies:
-            log.info("monitor: cookies получены через curl_cffi (%s шт.)", len(cookies))
-            return cookies
-        else:
-            log.warning("curl_cffi не вернул cookies")
-            return {}
+        session.get("https://m.avito.ru/", timeout=10, headers=HEADERS)
+
+        result = []
+        jar = getattr(session.cookies, "jar", session.cookies)
+        for c in jar:
+            result.append({
+                "name": c.name,
+                "value": c.value,
+                "domain": getattr(c, "domain", "") or ".avito.ru",
+                "path": getattr(c, "path", "") or "/",
+            })
+
+        if result:
+            log.info("monitor: cookies через curl_cffi (%s шт.)", len(result))
+            return result
+
+        log.warning("curl_cffi не вернул cookies")
+        return []
     except Exception as e:
-        log.warning(f"Не удалось получить cookies через curl_cffi: {e}")
-        return {}
+        log.warning("Не удалось получить cookies через curl_cffi: %s", e)
+        return []
 
 
 def _setup_auto_masking(client: AsyncAvitoClient) -> None:
-    """Настраивает автоматическую маскировку поверх SDK."""
-    # 1) Приоритет — cookies из файла (экспорт из Chrome)
-    file_cookies = _load_cookies_from_file()
-    if file_cookies:
-        cookies = file_cookies
-        log.info("monitor: cookies из файла: %d шт.", len(cookies))
-    else:
-        # 2) Fallback — browser_cookie3 / curl_cffi
-        log.warning("monitor: data/cookies.json не найден — пробую browser_cookie3/curl_cffi")
-        cookies = _get_fresh_cookies()
+    """Маскировка: cookies + HEADERS, cookies фильтруются по домену URL."""
 
-    if not cookies:
+    all_cookies = _load_cookies_from_file()
+
+    if all_cookies:
+        log.info("monitor: cookies из файла: %d шт. (с domain/path)", len(all_cookies))
+    else:
+        log.warning("monitor: cookies.json не найден — пробую browser_cookie3/curl_cffi")
+        all_cookies = _get_fresh_cookies()
+
+    if not all_cookies:
         log.warning("monitor: cookies не получены, работаем без них")
         return
 
-    # Прокидываем в transport (на случай, если SDK умеет)
-    try:
-        client.transport.cookies = cookies
-    except Exception:
-        log.debug("monitor: transport.cookies не поддерживается, используем заголовок")
-
-    cookie_string = "; ".join(f"{k}={v}" for k, v in cookies.items())
-
-    # Модифицируем transport SDK, чтобы он добавлял cookies в каждый запрос
     original_request = client.transport.request
 
     async def request_with_cookies(method, url, headers=None, **kwargs):
+        host = (urlparse(str(url)).hostname or "").lower()
+
+        # Отбираем ТОЛЬКО cookies, чей domain подходит под хост запроса
+        selected = [c for c in all_cookies if _cookie_matches(c["domain"], host)]
+        cookie_string = "; ".join(f'{c["name"]}={c["value"]}' for c in selected)
+
         if headers is None:
             headers = {}
-        if "Cookie" not in headers and cookie_string:
+
+        if cookie_string:
             headers["Cookie"] = cookie_string
+
         for key, value in HEADERS.items():
             if key not in headers and key != "Cookie":
                 headers[key] = value
+
+        log.debug(
+            "monitor: %s → %d cookies (из %d)",
+            host, len(selected), len(all_cookies),
+        )
+
         return await original_request(method, url, headers=headers, **kwargs)
 
     client.transport.request = request_with_cookies
 
-    log.info("monitor: авто-маскировка включена, cookies: %s шт.", len(cookies))
+    log.info("monitor: авто-маскировка включена (фильтр cookies по домену)")
 
 
 # Пример использования (для теста)
 async def test_masking():
     """Тестовая функция для проверки работы маскировки."""
-    
+
     async with AsyncAvitoClient(
         proxy=None,
         timeout=25,
@@ -154,13 +240,11 @@ async def test_masking():
         tracker_db=None,
         enable_tracking=False,
     ) as client:
-        
-        # Настраиваем авто-маскировку
+
         _setup_auto_masking(client)
-        
-        # Пробуем сделать запрос
+
         test_url = "https://m.avito.ru/kostroma/tovary_dlya_detey_i_igrushki?q=lego"
-        
+
         try:
             items = await client.scrape_page_items(test_url)
             log.info(f"Успешно получено {len(items)} объявлений")
