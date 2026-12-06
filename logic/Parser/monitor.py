@@ -1,9 +1,8 @@
 """Упрощённый мониторинг Avito для MVP. Схему PostgreSQL не меняет."""
 
 import asyncio
-from collections import deque
-from datetime import datetime, timezone, timedelta
-import random
+from datetime import datetime, timezone
+
 from aiogram import Bot
 from avito_sdk import AdsFilter, AsyncAvitoClient
 from .cookies import _setup_auto_masking
@@ -28,11 +27,6 @@ MIN_AGE_SEC            = MONITOR_MIN_AGE_SEC
 SEEN_LIMIT             = MONITOR_SEEN_LIMIT
 SEARCH_PAUSE_SEC       = MONITOR_SEARCH_PAUSE_SEC
 RATE_LIMIT_BACKOFF_SEC = MONITOR_RATE_LIMIT_BACKOFF_SEC
-
-# --- Лимит HTTP-запросов: 30 в минуту (sliding window 60 сек) ---
-RATE_LIMIT_PER_MIN = 30
-RATE_WINDOW_SEC    = 60
-_request_times: deque = deque()
 
 # Заголовки должны соответствовать Android Chrome 124.
 HEADERS = {
@@ -82,37 +76,6 @@ def _set_headers(client: AsyncAvitoClient) -> None:
         log.info("monitor: TLS-отпечаток chrome124 применён")
 
 
-def _instrument_rate_limit(client: AsyncAvitoClient) -> None:
-    """Считает КАЖДЫЙ HTTP-запрос (scrape + enrich + любые ретраи)
-    и держит 30 запросов / 60 сек (sliding window).
-    """
-    orig = client.transport.request
-
-    async def wrapped(method, url, **kwargs):
-        while True:
-            now = datetime.now(timezone.utc)
-            cutoff = now - timedelta(seconds=RATE_WINDOW_SEC)
-
-            # выбрасываем всё, что старше окна
-            while _request_times and _request_times[0] < cutoff:
-                _request_times.popleft()
-
-            if len(_request_times) < RATE_LIMIT_PER_MIN:
-                _request_times.append(now)
-                break
-
-            wait = max(
-                0.5,
-                (_request_times[0] + timedelta(seconds=RATE_WINDOW_SEC) - now).total_seconds(),
-            )
-            log.debug("monitor: rate limit %s/мин — жду %.1f сек", RATE_LIMIT_PER_MIN, wait)
-            await asyncio.sleep(wait)
-
-        return await orig(method, url, **kwargs)
-
-    client.transport.request = wrapped
-
-
 def _id(item) -> str:
     value = getattr(item, "id", None) or getattr(item, "item_id", None)
     return str(value).strip() if value is not None else ""
@@ -137,7 +100,6 @@ def _remember(search_id: int, item_id: str) -> None:
     if len(ids) > SEEN_LIMIT:
         ids.pop()
 
-
 def _is_rate_limited(exc: BaseException) -> bool:
     """429 от avito-sdk.
 
@@ -145,15 +107,17 @@ def _is_rate_limited(exc: BaseException) -> bool:
     Ни в тексте, ни в __cause__ нет надёжного .status == 429,
     поэтому считаем любую такую ошибку rate-limit'ом.
     """
+    # явный статус, если вдруг появится в будущем SDK
     cause = exc.__cause__ or exc
     status = getattr(cause, "status", None) or getattr(cause, "status_code", None)
-    if status == 429 or status == 439 or status == 403:
+    if status == 429 or status ==439:
         return True
 
     text = f"{exc} {cause}".lower()
     if "429" in text or "439" in text or "rate limited" in text or "too many requests" in text:
         return True
 
+    # главный маркер: RuntimeError от avito_sdk.http.request
     if isinstance(exc, RuntimeError) and "attempts" in text:
         return True
 
@@ -188,6 +152,7 @@ async def _pick_proxy() -> str | None:
     return None
 
 
+
 async def _process_search(
     bot: Bot,
     client: AsyncAvitoClient,
@@ -204,9 +169,6 @@ async def _process_search(
             search_id,
         )
         return
-
-    # Рандомная пауза перед запросом — не бьём «ровно по таймеру».
-    await asyncio.sleep(random.uniform(1.5, 4.0))
 
     # Один запрос Avito для одного поиска.
     try:
@@ -291,16 +253,7 @@ async def _process_search(
             continue
 
         if _date(item) is None:
-            # Человеческая пауза перед запросом к API (рандом расширен).
-            await asyncio.sleep(random.uniform(2.5, 6.5))
-
-            try:
-                await client.enrich_item(item)
-            except Exception as enrich_exc:
-                if _is_rate_limited(enrich_exc) or "403" in str(enrich_exc):
-                    log.warning("monitor: enrich_item заблокирован (403/429). Пропускаем.")
-                    continue
-                raise
+            await client.enrich_item(item)
 
             if _date(item) is not None:
                 enriched_dates += 1
@@ -316,6 +269,8 @@ async def _process_search(
     candidates = []
     candidate_ids = set()
     missing_dates = 0
+
+    #seen_ids = _seen.get(search_id, set())
 
     # Находим позицию первого уже известного объявления.
     first_seen_index = next(
@@ -402,15 +357,14 @@ async def _process_search(
         )
 
 
+
 async def monitor_loop(bot: Bot) -> None:
     """Фоновый цикл. Вызывается из run.py как monitor_loop(bot)."""
 
     log.info(
-        "monitor: запущен, интервал %s сек., пауза между поисками %s сек., "
-        "лимит %s зап/мин.",
+        "monitor: запущен, интервал %s сек., пауза между поисками %s сек.",
         CHECK_INTERVAL_SEC,
         SEARCH_PAUSE_SEC,
-        RATE_LIMIT_PER_MIN,
     )
 
     while True:
@@ -422,13 +376,12 @@ async def monitor_loop(bot: Bot) -> None:
 
                 async with AsyncAvitoClient(
                     proxy=proxy,
-                    timeout=40,          # было 25 — меньше обрывов, меньше ретраев
-                    max_retries=0,       # было 2 — SDK-ретраи 2–4 сек добивают до 403
+                    timeout=25,
+                    max_retries=2,
                     tracker_db=None,
                     enable_tracking=False,
                 ) as client:
                     _setup_auto_masking(client)
-                    _instrument_rate_limit(client)   # лимитер 30/мин на транспорт
 
                     # Важно: последовательная обработка.
                     # Никакого asyncio.gather для ссылок.
@@ -447,9 +400,7 @@ async def monitor_loop(bot: Bot) -> None:
 
                         # Пауза между поисками, кроме последнего.
                         if i < len(searches) - 1:
-                            await asyncio.sleep(
-                                SEARCH_PAUSE_SEC + random.uniform(1.0, 4.0)
-                            )
+                            await asyncio.sleep(SEARCH_PAUSE_SEC)
 
             else:
                 log.debug("monitor: активных поисков нет")
