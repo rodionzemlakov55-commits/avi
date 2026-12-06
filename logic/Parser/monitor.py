@@ -72,7 +72,7 @@ def _set_headers(client: AsyncAvitoClient) -> None:
             "curl_cffi отсутствует: TLS-отпечаток Chrome 124 недоступен"
         )
     else:
-        client.transport.impersonate = "chrome124"
+        client.transport.impersonate = "auto"
         log.info("monitor: TLS-отпечаток chrome124 применён")
 
 
