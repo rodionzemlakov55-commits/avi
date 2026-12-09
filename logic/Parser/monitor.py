@@ -1,5 +1,5 @@
 """Упрощённый мониторинг Avito для MVP. Схему PostgreSQL не меняет."""
-
+from urllib.parse import urlparse
 import asyncio
 from datetime import datetime, timezone
 from aiogram import Bot
