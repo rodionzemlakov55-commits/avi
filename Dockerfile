@@ -4,8 +4,10 @@ WORKDIR /app
 
 ENV PIP_DEFAULT_TIMEOUT=120 PIP_RETRIES=10
 
+# ===== ФИКС: libatomic1 — нужен для node в playwright install =====
 RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
+    libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt requirements.txt
@@ -59,12 +61,11 @@ RUN set -e && \
 
 RUN python -c 'from aiogram.client.default import DefaultBotProperties; print("✅ aiogram 3.x")' 2>/dev/null || true
 
-# ===== Chromium для Playwright =====
+# ===== Chromium для Playwright (теперь node найдёт libatomic) =====
 RUN playwright install chromium
 
 RUN pip cache purge || true
 
-# ===== 2-й apt-get: Chromium-deps =====
 RUN apt-get update && apt-get install -y --no-install-recommends \
     wget curl gnupg ca-certificates fonts-liberation \
     libasound2 libatk-bridge2.0-0 libatk1.0-0 libc6 libcairo2 libcups2 \
