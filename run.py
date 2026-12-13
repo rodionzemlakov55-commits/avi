@@ -4,6 +4,7 @@ import asyncio
 from aiogram import Bot
 
 from logic.Parser.monitor import monitor_loop
+from logic.Parser.refresh_cookies import main as refresh_loop
 from logic.Tg.Tg import create_bot, start_bot
 from system.Bd import porster
 from system.Detector import start_detector
@@ -14,13 +15,23 @@ log = get_logger(__name__)
 
 
 async def _run_component(name: str, component) -> None:
-    """Считает неожиданное нормальное завершение фонового компонента ошибкой."""
     await component
     raise RuntimeError(f"Фоновый компонент '{name}' завершился неожиданно")
 
 
+async def _safe_refresh():
+    """Refresh cookies — не валит бота при ошибке."""
+    while True:
+        try:
+            await refresh_loop()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("cookies-refresher упал — перезапуск через 5 мин")
+            await asyncio.sleep(300)
+
+
 async def _run_application(bot: Bot) -> None:
-    """Запускает компоненты параллельно и контролирует их жизненный цикл."""
     async with asyncio.TaskGroup() as task_group:
         task_group.create_task(
             _run_component("telegram-polling", start_bot(bot)),
@@ -29,6 +40,10 @@ async def _run_application(bot: Bot) -> None:
         task_group.create_task(
             _run_component("avito-monitor", monitor_loop(bot)),
             name="avito-monitor",
+        )
+        task_group.create_task(
+            _safe_refresh(),
+            name="cookies-refresher",
         )
 
         if ADMIN_IDS:
@@ -44,12 +59,11 @@ async def main() -> None:
     bot: Bot | None = None
 
     log.info("Запуск приложения")
-    try:    
+    try:
         log.info("Инициализация PostgreSQL")
         await porster.init()
         log.info("PostgreSQL готов")
 
-        # Один экземпляр Bot используется polling, мониторингом и Detector.
         bot = create_bot()
         log.info("Общий Telegram Bot создан")
 
@@ -62,20 +76,16 @@ async def main() -> None:
         log.exception("Критическая ошибка приложения")
         raise
     finally:
-        # Polling не закрывает общую сессию самостоятельно:
-        # после остановки всех задач закрываем её централизованно.
         if bot is not None:
             try:
                 await bot.session.close()
                 log.info("Telegram-сессия закрыта")
             except Exception:
                 log.exception("Ошибка при закрытии Telegram-сессии")
-
         try:
             await porster.close()
         except Exception:
             log.exception("Ошибка при закрытии PostgreSQL pool")
-
         log.info("Приложение остановлено")
 
 
