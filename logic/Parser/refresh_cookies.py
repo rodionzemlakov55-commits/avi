@@ -9,10 +9,9 @@ import random
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-
+import os
 from playwright.async_api import async_playwright
-
-OUT_FILE = Path(__file__).resolve().parent / "cookies.json"
+OUT_FILE = Path(os.getenv("DATA_DIR", "/app/data")) / "cookies.json"
 URL = "https://www.avito.ru/all/lichnye_veschi?q=iphone"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
