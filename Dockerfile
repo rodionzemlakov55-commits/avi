@@ -4,7 +4,6 @@ WORKDIR /app
 
 ENV PIP_DEFAULT_TIMEOUT=120 PIP_RETRIES=10
 
-# ===== ИЗМЕНЕНИЕ: убраны gcc/python3-dev/libpq-dev/postgresql-client (wheels, -350 MB), добавлен xvfb =====
 RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     && rm -rf /var/lib/apt/lists/*
@@ -65,7 +64,7 @@ RUN playwright install chromium
 
 RUN pip cache purge || true
 
-# ===== 2-й apt-get: Chromium-deps (как было) =====
+# ===== 2-й apt-get: Chromium-deps =====
 RUN apt-get update && apt-get install -y --no-install-recommends \
     wget curl gnupg ca-certificates fonts-liberation \
     libasound2 libatk-bridge2.0-0 libatk1.0-0 libc6 libcairo2 libcups2 \
@@ -76,25 +75,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxss1 libxtst6 lsb-release xdg-utils unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# ===== Google Chrome + ChromeDriver (как было) =====
-RUN mkdir -p /etc/apt/keyrings \
-    && wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /etc/apt/keyrings/google-chrome.gpg \
-    && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" >> /etc/apt/sources.list.d/google-chrome.list \
-    && apt-get update \
-    && apt-get install -y google-chrome-stable \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN CHROME_VERSION=$(google-chrome --version | grep -oP '\d+\.\d+\.\d+\.\d+' | head -1) \
-    && CHROME_MAJOR_VERSION=$(echo $CHROME_VERSION | cut -d. -f1) \
-    && (curl -s "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json" | grep -o '"url": "[^"]*chromedriver[^"]*linux64[^"]*"' | head -1 | cut -d'"' -f4 | wget -q -O /tmp/chromedriver.zip -i - \
-    && unzip /tmp/chromedriver.zip -d /tmp/ \
-    && find /tmp -name 'chromedriver' -type f -executable -exec mv {} /usr/local/bin/chromedriver \; \
-    && chmod +x /usr/local/bin/chromedriver \
-    && rm -rf /tmp/chromedriver* || true) || true
-
 ENV DISPLAY=:99
-ENV CHROME_BIN=/usr/bin/google-chrome
-ENV CHROMEDRIVER_PATH=/usr/local/bin/chromedriver
 
 RUN python -c 'import dotenv' 2>/dev/null || pip install --no-cache-dir "python-dotenv>=1.0.0"
 
@@ -103,5 +84,4 @@ COPY . .
 ENV DATA_DIR=/app/data
 RUN mkdir -p /app/data && chmod 777 /app/data
 
-# ===== CMD: stderr → stdout =====
 CMD ["sh", "-c", "xvfb-run -a python -u run.py 2>&1"]
