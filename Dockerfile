@@ -120,4 +120,4 @@ RUN mkdir -p /app/data && chmod 777 /app/data
 RUN chown -R $(id -u):$(id -g) /app/data 2>/dev/null || chown -R 1000:1000 /app/data || true
 
 # ===== ПРАВКА №3: xvfb-run + run.py =====
-CMD ["xvfb-run", "-a", "python", "run.py"]
+CMD ["sh", "-c", "xvfb-run -a python -u main.py 2>&1"]
