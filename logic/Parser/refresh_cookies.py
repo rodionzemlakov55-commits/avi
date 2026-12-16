@@ -1,22 +1,24 @@
-"""Обновление cookies Avito через Playwright. Цикл раз в час.
+"""Обновление cookies Avito через Playwright.
 
-Playwright идёт ЧЕРЕЗ ТОТ ЖЕ прокси, что и бот → cookies от того же IP.
+Playwright → локальный прокси 127.0.0.1:8888 (без auth)
+          → локальный прокси читает upstream из БД при каждом CONNECT
+          → upstream (mobpool) с правильным Basic auth
 """
 
 import asyncio
+import base64
 import json
 import logging
 import os
 import random
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse, unquote
+from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright
 
-from system.Bd import porster   # ← прокси из БД
+from system.Bd import porster
 
-# ===== DATA_DIR =====
 OUT_FILE = Path(os.getenv("DATA_DIR", "/app/data")) / "cookies.json"
 
 URL = "https://www.avito.ru/all/lichnye_veschi?q=iphone"
@@ -31,43 +33,161 @@ MIN_COOKIES = 20
 REFRESH_INTERVAL_MIN = 3000
 REFRESH_INTERVAL_MAX = 4200
 
+LOCAL_PROXY_HOST = "127.0.0.1"
+LOCAL_PROXY_PORT = 8888
+
 log = logging.getLogger("logic.Parser.refresh_cookies")
 
 
-def _parse_proxy(proxy_url: str) -> dict:
-    """http://user:pass@host:port → {server, username, password}.
+# ============================================================
+# ЛОКАЛЬНЫЙ ПРОКСИ (читает upstream из БД при каждом CONNECT)
+# ============================================================
 
-    Playwright ждёт отдельные username/password, НЕ user:pass@ в URL.
-    unquote — для кириллицы / %XX в пароле.
-    """
-    p = urlparse(proxy_url)
-    result = {"server": f"{p.scheme}://{p.hostname}:{p.port}"}
-    if p.username:
-        result["username"] = unquote(p.username)
-    if p.password:
-        result["password"] = unquote(p.password)
-    return result
-
-
-async def _get_proxy() -> str | None:
+async def _get_upstream_from_db() -> str | None:
+    """Берёт первый свободный прокси из БД. None если пусто."""
     try:
-        # auto-init БД, если не инициализирована
         if porster._pool is None:
-            log.info("refresh_cookies: БД не инициализирована — init()")
             await porster.init()
-
         proxies = await porster.get_free_proxies(limit=1)
-        if proxies:
-            log.info("refresh_cookies: прокси из БД")
-            return proxies[0]
+        return proxies[0] if proxies else None
     except Exception as e:
-        log.warning("refresh_cookies: прокси из БД не получен: %s", e)
-    log.warning("refresh_cookies: прокси в БД нет — Playwright с домашнего IP")
-    return None
+        log.warning("local-proxy: не прочитать прокси из БД: %s", e)
+        return None
 
+
+async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        pass
+
+
+async def _local_proxy_handle(
+    client_reader: asyncio.StreamReader,
+    client_writer: asyncio.StreamWriter,
+) -> None:
+    """Обработка одного CONNECT. Читает upstream из БД КАЖДЫЙ раз."""
+    up_writer = None
+    try:
+        # 1) Получаем upstream из БД (динамически — каждый запрос)
+        upstream_url = await _get_upstream_from_db()
+        if not upstream_url:
+            log.warning("local-proxy: в БД нет прокси")
+            client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            await client_writer.drain()
+            return
+
+        u = urlparse(upstream_url)
+        if not u.hostname or not u.port:
+            log.warning("local-proxy: битый URL в БД: %s", upstream_url)
+            client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            await client_writer.drain()
+            return
+
+        # 2) Читаем CONNECT от Playwright (без auth)
+        first_line = await asyncio.wait_for(client_reader.readline(), timeout=15)
+        parts = first_line.split()
+        if len(parts) < 2 or parts[0] != b"CONNECT":
+            log.warning("local-proxy: не CONNECT: %r", first_line[:100])
+            client_writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            await client_writer.drain()
+            return
+
+        target = parts[1].decode()  # "host:port"
+
+        # Съедаем оставшиеся заголовки от Playwright
+        while True:
+            h = await asyncio.wait_for(client_reader.readline(), timeout=5)
+            if h in (b"\r\n", b"\n", b""):
+                break
+
+        # 3) Подключаемся к upstream (mobpool)
+        up_reader, up_writer = await asyncio.wait_for(
+            asyncio.open_connection(u.hostname, u.port),
+            timeout=15,
+        )
+
+        # 4) Отправляем CONNECT с Basic auth на upstream
+        credentials = f"{u.username}:{u.password}"
+        auth = base64.b64encode(credentials.encode("utf-8")).decode("ascii")
+        req = (
+            f"CONNECT {target} HTTP/1.1\r\n"
+            f"Host: {target}\r\n"
+            f"Proxy-Authorization: Basic {auth}\r\n"
+            f"Proxy-Connection: keep-alive\r\n"
+            f"\r\n"
+        )
+        up_writer.write(req.encode("ascii"))
+        await up_writer.drain()
+
+        # 5) Читаем ответ upstream
+        resp = await asyncio.wait_for(
+            up_reader.readuntil(b"\r\n\r\n"),
+            timeout=15,
+        )
+        status_line = resp.split(b"\r\n", 1)[0]
+        status_parts = status_line.split()
+        if len(status_parts) < 2 or status_parts[1] != b"200":
+            log.warning("local-proxy: upstream ответил: %s", status_line[:100])
+            client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            await client_writer.drain()
+            return
+
+        # 6) Говорим Playwright "ОК" — теперь просто перекачиваем байты
+        client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        await client_writer.drain()
+
+        log.info("local-proxy: CONNECT %s → %s:%s OK",
+                 target, u.hostname, u.port)
+
+        # 7) Прозрачный туннель
+        await asyncio.gather(
+            _pipe(client_reader, up_writer),
+            _pipe(up_reader, client_writer),
+            return_exceptions=True,
+        )
+
+    except asyncio.TimeoutError:
+        log.warning("local-proxy: timeout")
+    except Exception as e:
+        log.exception("local-proxy: ошибка: %s", e)
+    finally:
+        if up_writer is not None:
+            up_writer.close()
+            try:
+                await up_writer.wait_closed()
+            except Exception:
+                pass
+        client_writer.close()
+        try:
+            await client_writer.wait_closed()
+        except Exception:
+            pass
+
+
+async def _start_local_proxy() -> asyncio.AbstractServer:
+    """Запускает локальный прокси на 127.0.0.1:8888."""
+    server = await asyncio.start_server(
+        _local_proxy_handle,
+        host=LOCAL_PROXY_HOST,
+        port=LOCAL_PROXY_PORT,
+        backlog=50,
+    )
+    log.info("local-proxy: слушаю %s:%d", LOCAL_PROXY_HOST, LOCAL_PROXY_PORT)
+    return server
+
+
+# ============================================================
+# SCRAPE через локальный прокси
+# ============================================================
 
 async def _scrape() -> list[dict] | None:
-    proxy_url = await _get_proxy()
+    """Playwright → 127.0.0.1:8888 (без auth) → upstream из БД → Avito."""
 
     launch_kwargs = {
         "headless": False,
@@ -77,16 +197,11 @@ async def _scrape() -> list[dict] | None:
             "--disable-blink-features=AutomationControlled",
             "--disable-gpu",
         ],
+        # Локальный прокси — БЕЗ auth (auth делает сам local proxy)
+        "proxy": {
+            "server": f"http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}",
+        },
     }
-
-    # ===== ФИКС: разбор URL на server/username/password =====
-    if proxy_url:
-        launch_kwargs["proxy"] = _parse_proxy(proxy_url)
-        log.info(
-            "refresh_cookies: Playwright proxy server=%s username=%s",
-            launch_kwargs["proxy"]["server"],
-            launch_kwargs["proxy"].get("username", "?"),
-        )
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(**launch_kwargs)
@@ -159,18 +274,29 @@ async def main() -> None:
     OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
     _log(f"refresh_cookies: старт, файл {OUT_FILE}")
 
-    ok = await _refresh_once()
-    if not ok:
-        log.error("Playwright failed %dx — cookies.json НЕ обновлён", MAX_ATTEMPTS)
+    # 1) Запускаем локальный прокси (один раз на весь цикл)
+    server = await _start_local_proxy()
 
-    while True:
-        sleep_sec = random.uniform(REFRESH_INTERVAL_MIN, REFRESH_INTERVAL_MAX)
-        _log(f"следующий refresh через {sleep_sec/60:.1f} мин")
-        await asyncio.sleep(sleep_sec)
-
+    try:
         ok = await _refresh_once()
         if not ok:
-            _log("refresh провалился — попробую через час")
+            log.error("Playwright failed %dx — cookies.json НЕ обновлён", MAX_ATTEMPTS)
+
+        while True:
+            sleep_sec = random.uniform(REFRESH_INTERVAL_MIN, REFRESH_INTERVAL_MAX)
+            _log(f"следующий refresh через {sleep_sec/60:.1f} мин")
+            await asyncio.sleep(sleep_sec)
+
+            ok = await _refresh_once()
+            if not ok:
+                _log("refresh провалился — попробую через час")
+    finally:
+        server.close()
+        try:
+            await server.wait_closed()
+        except Exception:
+            pass
+        _log("local-proxy остановлен")
 
 
 if __name__ == "__main__":
