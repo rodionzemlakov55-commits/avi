@@ -6,6 +6,12 @@
 
 Все остальные сигналы (HEADERS desktop Linux, impersonate=chrome124, cookies с www.avito.ru)
 уже согласованы — не трогаем.
+
+Диагностика через system/Diag.py:
+- Diag.cookies()   — снимок cookies.json на старте
+- Diag.transport() — снимок transport (impersonate, session и т.п.)
+- Diag.req()       — снимок исходящего запроса (cookie_n, ua, referer, sec-ch)
+- Diag.exception() — цепочка исключений + тело ответа 403/439
 """
 
 import importlib
@@ -23,6 +29,7 @@ except ImportError:
 
 from avito_sdk import AsyncAvitoClient
 from system.Logger import get_logger
+from system import Diag
 
 log = get_logger(__name__)
 
@@ -211,7 +218,20 @@ def _setup_auto_masking(client: AsyncAvitoClient) -> None:
             if k not in headers and k != "Cookie":
                 headers[k] = v
 
-        return await original_request(method, url, headers=headers, **kwargs)
+        # ===== DIAG: снимок исходящего запроса (cookie_n, ua, referer, sec-ch) =====
+        if "/all/" in str(url) or "/api/" in str(url):
+            Diag.req("scrape", url, headers)
+
+        # ===== DIAG: при ошибке — цепочка исключений + тело 403/439 =====
+        try:
+            return await original_request(method, url, headers=headers, **kwargs)
+        except Exception as exc:
+            Diag.exception("scrape", exc, url)
+            raise
 
     client.transport.request = request_with_cookies
     log.info("monitor: авто-маскировка включена (cookies.json читается каждый запрос)")
+
+    # ===== DIAG: снимок cookies.json и transport — один раз при setup =====
+    Diag.cookies(COOKIES_FILE, force=True)
+    Diag.transport(client)
