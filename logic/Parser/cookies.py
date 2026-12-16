@@ -1,5 +1,14 @@
-"""Маскировка для avito_sdk: cookies + HEADERS + TLS, чтение cookies.json при каждом запросе."""
+"""Маскировка для avito_sdk: cookies + HEADERS + TLS, чтение cookies.json при каждом запросе.
 
+Патч A: SDK переписывает www.avito.ru → m.avito.ru для страниц (avito_sdk/http.py).
+Наш wrapper возвращает URL обратно на www.avito.ru (кроме /api/ — enrich оставлен на m),
+и переписывает referer m.avito.ru → www.avito.ru.
+
+Все остальные сигналы (HEADERS desktop Linux, impersonate=chrome124, cookies с www.avito.ru)
+уже согласованы — не трогаем.
+"""
+
+import importlib
 import json
 from pathlib import Path
 from urllib.parse import urlparse
@@ -110,6 +119,36 @@ def _get_fresh_cookies() -> list[dict]:
     return []
 
 
+def _patch_sdk_referer() -> None:
+    """Патч A2b: если SDK кладёт referer m.avito.ru внутри original_request,
+    патчим дефолтный словарь в avito_sdk.http. Безопасно — try/except.
+    """
+    try:
+        sdk_http = importlib.import_module("avito_sdk.http")
+    except Exception as e:
+        log.debug("referer patch: avito_sdk.http не импортируется: %s", e)
+        return
+
+    patched = 0
+    for attr in dir(sdk_http):
+        try:
+            val = getattr(sdk_http, attr)
+        except Exception:
+            continue
+        if not isinstance(val, dict):
+            continue
+        for key in ("referer", "Referer"):
+            v = val.get(key)
+            if isinstance(v, str) and "m.avito.ru" in v:
+                val[key] = v.replace("m.avito.ru", "www.avito.ru")
+                patched += 1
+
+    if patched:
+        log.info("monitor: referer патч в avito_sdk.http: %d ключей", patched)
+    else:
+        log.debug("monitor: referer патч — нечего менять")
+
+
 def _setup_auto_masking(client: AsyncAvitoClient) -> None:
     """Патчит transport ОДИН РАЗ. Cookies читаются из файла при КАЖДОМ запросе."""
 
@@ -119,6 +158,9 @@ def _setup_auto_masking(client: AsyncAvitoClient) -> None:
         log.info("monitor: impersonate = chrome124 (desktop Linux)")
     except Exception:
         log.exception("monitor: не удалось установить impersonate")
+
+    # ===== ФИКС A2b: referer в дефолтах SDK =====
+    _patch_sdk_referer()
 
     original_request = client.transport.request
 
@@ -136,8 +178,26 @@ def _setup_auto_masking(client: AsyncAvitoClient) -> None:
         if headers is None:
             headers = {}
 
+        # ===== ФИКС A1: SDK переписывает www → m для страниц;
+        #      возвращаем www. /api/ не трогаем (enrich остаётся на m) =====
+        s = str(url)
+        if "://m.avito.ru/" in s and "/api/" not in s:
+            url = s.replace("://m.avito.ru/", "://www.avito.ru/")
+            new_host = (urlparse(str(url)).hostname or "").lower()
+            if new_host == "www.avito.ru":
+                log.info("monitor: rewrite m→www: %s", url)
+            else:
+                log.debug("monitor: rewrite m→www: %s", url)
+
+        # ===== ФИКС A2a: referer m.avito.ru → www.avito.ru =====
+        for key in ("referer", "Referer"):
+            v = headers.get(key)
+            if isinstance(v, str) and "m.avito.ru" in v:
+                headers[key] = v.replace("m.avito.ru", "www.avito.ru")
+
+        # ===== cookies из файла при каждом запросе =====
         if "Cookie" not in headers:
-            all_cookies = _load_cookies_from_file()   # ← каждый запрос
+            all_cookies = _load_cookies_from_file()
             if all_cookies:
                 host = (urlparse(str(url)).hostname or "").lower()
                 selected = [c for c in all_cookies if _cookie_matches(c["domain"], host)]
@@ -146,6 +206,7 @@ def _setup_auto_masking(client: AsyncAvitoClient) -> None:
                         f'{c["name"]}={c["value"]}' for c in selected
                     )
 
+        # ===== дефолтные HEADERS (desktop Linux) =====
         for k, v in HEADERS.items():
             if k not in headers and k != "Cookie":
                 headers[k] = v
