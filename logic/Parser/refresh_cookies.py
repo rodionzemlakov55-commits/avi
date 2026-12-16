@@ -1,4 +1,7 @@
+"""Обновление cookies Avito через Playwright. Цикл раз в час.
 
+Playwright идёт ЧЕРЕЗ ТОТ ЖЕ прокси, что и бот → cookies от того же IP.
+"""
 
 import asyncio
 import json
@@ -7,12 +10,13 @@ import os
 import random
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse, unquote
 
 from playwright.async_api import async_playwright
 
 from system.Bd import porster   # ← прокси из БД
 
-# ===== ПРАВКА: DATA_DIR =====
+# ===== DATA_DIR =====
 OUT_FILE = Path(os.getenv("DATA_DIR", "/app/data")) / "cookies.json"
 
 URL = "https://www.avito.ru/all/lichnye_veschi?q=iphone"
@@ -29,9 +33,25 @@ REFRESH_INTERVAL_MAX = 4200
 
 log = logging.getLogger("logic.Parser.refresh_cookies")
 
+
+def _parse_proxy(proxy_url: str) -> dict:
+    """http://user:pass@host:port → {server, username, password}.
+
+    Playwright ждёт отдельные username/password, НЕ user:pass@ в URL.
+    unquote — для кириллицы / %XX в пароле.
+    """
+    p = urlparse(proxy_url)
+    result = {"server": f"{p.scheme}://{p.hostname}:{p.port}"}
+    if p.username:
+        result["username"] = unquote(p.username)
+    if p.password:
+        result["password"] = unquote(p.password)
+    return result
+
+
 async def _get_proxy() -> str | None:
     try:
-        # ===== ФИКС: auto-init БД, если не инициализирована =====
+        # auto-init БД, если не инициализирована
         if porster._pool is None:
             log.info("refresh_cookies: БД не инициализирована — init()")
             await porster.init()
@@ -58,9 +78,15 @@ async def _scrape() -> list[dict] | None:
             "--disable-gpu",
         ],
     }
+
+    # ===== ФИКС: разбор URL на server/username/password =====
     if proxy_url:
-        launch_kwargs["proxy"] = {"server": proxy_url}
-        log.info("refresh_cookies: Playwright через прокси")
+        launch_kwargs["proxy"] = _parse_proxy(proxy_url)
+        log.info(
+            "refresh_cookies: Playwright proxy server=%s username=%s",
+            launch_kwargs["proxy"]["server"],
+            launch_kwargs["proxy"].get("username", "?"),
+        )
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(**launch_kwargs)
