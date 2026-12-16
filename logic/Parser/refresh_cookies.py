@@ -1,8 +1,8 @@
-"""Обновление cookies Avito через Playwright.
+"""Обновление cookies Avito через Playwright с локальным прокси.
 
-Playwright → локальный прокси 127.0.0.1:8888 (без auth)
-          → локальный прокси читает upstream из БД при каждом CONNECT
-          → upstream (mobpool) с правильным Basic auth
+Playwright → 127.0.0.1:8888 (без auth)
+          → локальный прокси читает upstream из БД (с кэшем 60 сек)
+          → CONNECT с Basic auth → mobpool → Avito
 """
 
 import asyncio
@@ -36,23 +36,48 @@ REFRESH_INTERVAL_MAX = 4200
 LOCAL_PROXY_HOST = "127.0.0.1"
 LOCAL_PROXY_PORT = 8888
 
+# ===== КЭШ upstream (1 SELECT вместо 200) =====
+UPSTREAM_CACHE_TTL = 60.0
+_upstream_cache: str | None = None
+_upstream_cache_ts: float = 0.0
+
 log = logging.getLogger("logic.Parser.refresh_cookies")
 
 
 # ============================================================
-# ЛОКАЛЬНЫЙ ПРОКСИ (читает upstream из БД при каждом CONNECT)
+# ЛОКАЛЬНЫЙ ПРОКСИ
 # ============================================================
 
+_proxy_tasks: set[asyncio.Task] = set()
+
+
 async def _get_upstream_from_db() -> str | None:
-    """Берёт первый свободный прокси из БД. None если пусто."""
+    """Берёт прокси из БД с кэшем на 60 сек."""
+    global _upstream_cache, _upstream_cache_ts
+
+    now = asyncio.get_event_loop().time()
+    if _upstream_cache and (now - _upstream_cache_ts) < UPSTREAM_CACHE_TTL:
+        return _upstream_cache
+
     try:
         if porster._pool is None:
+            log.info("local-proxy: БД не инициализирована — init()")
             await porster.init()
+
         proxies = await porster.get_free_proxies(limit=1)
-        return proxies[0] if proxies else None
+        if proxies:
+            _upstream_cache = proxies[0]
+            _upstream_cache_ts = now
+            log.info(
+                "local-proxy: upstream из БД (кэш на %ds)",
+                int(UPSTREAM_CACHE_TTL),
+            )
+            return _upstream_cache
     except Exception as e:
         log.warning("local-proxy: не прочитать прокси из БД: %s", e)
-        return None
+
+    _upstream_cache = None
+    return None
 
 
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -63,18 +88,20 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
                 break
             writer.write(data)
             await writer.drain()
-    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+    except (ConnectionResetError, BrokenPipeError):
         pass
+    except asyncio.CancelledError:
+        raise
 
 
 async def _local_proxy_handle(
     client_reader: asyncio.StreamReader,
     client_writer: asyncio.StreamWriter,
 ) -> None:
-    """Обработка одного CONNECT. Читает upstream из БД КАЖДЫЙ раз."""
     up_writer = None
+    pipe_tasks: list[asyncio.Task] = []
+
     try:
-        # 1) Получаем upstream из БД (динамически — каждый запрос)
         upstream_url = await _get_upstream_from_db()
         if not upstream_url:
             log.warning("local-proxy: в БД нет прокси")
@@ -84,12 +111,12 @@ async def _local_proxy_handle(
 
         u = urlparse(upstream_url)
         if not u.hostname or not u.port:
-            log.warning("local-proxy: битый URL в БД: %s", upstream_url)
+            log.warning("local-proxy: битый URL: %s", upstream_url)
             client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
             await client_writer.drain()
             return
 
-        # 2) Читаем CONNECT от Playwright (без auth)
+        # Читаем CONNECT от Playwright (без auth)
         first_line = await asyncio.wait_for(client_reader.readline(), timeout=15)
         parts = first_line.split()
         if len(parts) < 2 or parts[0] != b"CONNECT":
@@ -98,21 +125,21 @@ async def _local_proxy_handle(
             await client_writer.drain()
             return
 
-        target = parts[1].decode()  # "host:port"
+        target = parts[1].decode()
 
-        # Съедаем оставшиеся заголовки от Playwright
+        # Съедаем заголовки Playwright до пустой строки
         while True:
             h = await asyncio.wait_for(client_reader.readline(), timeout=5)
             if h in (b"\r\n", b"\n", b""):
                 break
 
-        # 3) Подключаемся к upstream (mobpool)
+        # Подключаемся к upstream (mobpool)
         up_reader, up_writer = await asyncio.wait_for(
             asyncio.open_connection(u.hostname, u.port),
             timeout=15,
         )
 
-        # 4) Отправляем CONNECT с Basic auth на upstream
+        # CONNECT с Basic auth (base64 в Python — UTF-8 работает)
         credentials = f"{u.username}:{u.password}"
         auth = base64.b64encode(credentials.encode("utf-8")).decode("ascii")
         req = (
@@ -125,7 +152,7 @@ async def _local_proxy_handle(
         up_writer.write(req.encode("ascii"))
         await up_writer.drain()
 
-        # 5) Читаем ответ upstream
+        # Читаем ответ upstream
         resp = await asyncio.wait_for(
             up_reader.readuntil(b"\r\n\r\n"),
             timeout=15,
@@ -138,31 +165,47 @@ async def _local_proxy_handle(
             await client_writer.drain()
             return
 
-        # 6) Говорим Playwright "ОК" — теперь просто перекачиваем байты
+        # Говорим Playwright "ОК" — дальше прозрачный pipe
         client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         await client_writer.drain()
 
-        log.info("local-proxy: CONNECT %s → %s:%s OK",
-                 target, u.hostname, u.port)
-
-        # 7) Прозрачный туннель
-        await asyncio.gather(
-            _pipe(client_reader, up_writer),
-            _pipe(up_reader, client_writer),
-            return_exceptions=True,
+        log.info(
+            "local-proxy: CONNECT %s → %s:%s OK",
+            target, u.hostname, u.port,
         )
 
+        # Прозрачный туннель: wait FIRST_COMPLETED (не gather)
+        pipe_tasks = [
+            asyncio.create_task(_pipe(client_reader, up_writer)),
+            asyncio.create_task(_pipe(up_reader, client_writer)),
+        ]
+        _, pending = await asyncio.wait(
+            pipe_tasks, return_when=asyncio.FIRST_COMPLETED,
+        )
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pipe_tasks, return_exceptions=True)
+
+    except asyncio.CancelledError:
+        raise
     except asyncio.TimeoutError:
         log.warning("local-proxy: timeout")
     except Exception as e:
         log.exception("local-proxy: ошибка: %s", e)
     finally:
+        for t in pipe_tasks:
+            if not t.done():
+                t.cancel()
+        if pipe_tasks:
+            await asyncio.gather(*pipe_tasks, return_exceptions=True)
+
         if up_writer is not None:
             up_writer.close()
             try:
                 await up_writer.wait_closed()
             except Exception:
                 pass
+
         client_writer.close()
         try:
             await client_writer.wait_closed()
@@ -170,10 +213,19 @@ async def _local_proxy_handle(
             pass
 
 
+def _handle_client(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+) -> None:
+    """Обёртка: start_server ждёт sync-callback, создаём задачу и храним."""
+    task = asyncio.create_task(_local_proxy_handle(reader, writer))
+    _proxy_tasks.add(task)
+    task.add_done_callback(_proxy_tasks.discard)
+
+
 async def _start_local_proxy() -> asyncio.AbstractServer:
-    """Запускает локальный прокси на 127.0.0.1:8888."""
     server = await asyncio.start_server(
-        _local_proxy_handle,
+        _handle_client,
         host=LOCAL_PROXY_HOST,
         port=LOCAL_PROXY_PORT,
         backlog=50,
@@ -182,13 +234,33 @@ async def _start_local_proxy() -> asyncio.AbstractServer:
     return server
 
 
+async def _stop_local_proxy(server: asyncio.AbstractServer) -> None:
+    """Закрывает сервер и отменяет/ждёт все pending-задачи."""
+    server.close()
+    try:
+        await server.wait_closed()
+    except Exception:
+        pass
+
+    if _proxy_tasks:
+        log.info("local-proxy: отменяю %d pending-задач", len(_proxy_tasks))
+        for t in list(_proxy_tasks):
+            if not t.done():
+                t.cancel()
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*_proxy_tasks, return_exceptions=True),
+                timeout=5.0,
+            )
+        except asyncio.TimeoutError:
+            log.warning("local-proxy: не все задачи завершились за 5 сек")
+
+
 # ============================================================
 # SCRAPE через локальный прокси
 # ============================================================
 
 async def _scrape() -> list[dict] | None:
-    """Playwright → 127.0.0.1:8888 (без auth) → upstream из БД → Avito."""
-
     launch_kwargs = {
         "headless": False,
         "args": [
@@ -197,10 +269,7 @@ async def _scrape() -> list[dict] | None:
             "--disable-blink-features=AutomationControlled",
             "--disable-gpu",
         ],
-        # Локальный прокси — БЕЗ auth (auth делает сам local proxy)
-        "proxy": {
-            "server": f"http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}",
-        },
+        "proxy": {"server": f"http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}"},
     }
 
     async with async_playwright() as p:
@@ -274,9 +343,7 @@ async def main() -> None:
     OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
     _log(f"refresh_cookies: старт, файл {OUT_FILE}")
 
-    # 1) Запускаем локальный прокси (один раз на весь цикл)
     server = await _start_local_proxy()
-
     try:
         ok = await _refresh_once()
         if not ok:
@@ -291,11 +358,7 @@ async def main() -> None:
             if not ok:
                 _log("refresh провалился — попробую через час")
     finally:
-        server.close()
-        try:
-            await server.wait_closed()
-        except Exception:
-            pass
+        await _stop_local_proxy(server)
         _log("local-proxy остановлен")
 
 
