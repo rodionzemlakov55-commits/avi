@@ -11,6 +11,12 @@ Playwright → 127.0.0.1:8888 (без auth)
 - Кэш upstream сбрасывается при не-200 и перед каждой retry-попыткой
 - Скриншот + HTML при провале scrape
 - Счётчики туннелей и ошибок по типам
+
+Диагностика через system/Diag.py:
+- Diag.proxies(porster) — read-only кол-во прокси в БД (на старте)
+- Diag.html(page, reason) — title/url/len/head при провале scrape
+- Diag.cookies(OUT_FILE, force=True) — снимок cookies.json после успеха
+- Diag.exception("scrape", exc) — цепочка исключений Playwright
 """
 
 import asyncio
@@ -27,6 +33,7 @@ from urllib.parse import urlparse, unquote
 from playwright.async_api import async_playwright
 
 from system.Bd import porster
+from system import Diag
 
 # ===== DATA_DIR =====
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
@@ -500,6 +507,9 @@ async def _save_diagnostics(page, reason: str) -> None:
     if not DIAGNOSTICS_ENABLED:
         return
     try:
+        # ===== DIAG: title/url/len/head — сразу в лог [DIAG] =====
+        await Diag.html(page, reason)
+
         DIAG_DIR.mkdir(parents=True, exist_ok=True)
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         prefix = DIAG_DIR / f"{ts}_{reason}"
@@ -551,6 +561,7 @@ async def _scrape() -> list[dict] | None:
             except Exception as e:
                 _log(f"goto failed: {type(e).__name__}: {e}")
                 await _save_diagnostics(page, "goto_failed")
+                Diag.exception("goto", e, URL)
                 raise
 
             status = response.status if response else None
@@ -639,6 +650,8 @@ async def _refresh_once() -> bool:
             if cookies:
                 _save_atomically(cookies)
                 _log(f"OK: {len(cookies)} cookies → {OUT_FILE}")
+                # ===== DIAG: снимок cookies.json после успеха =====
+                Diag.cookies(OUT_FILE, force=True)
                 return True
             _log(
                 f"attempt {attempt}/{MAX_ATTEMPTS}: "
@@ -660,6 +673,9 @@ async def main() -> None:
 
     _log(f"refresh_cookies: старт, файл {OUT_FILE}")
     _log(f"refresh_cookies: diagnostics → {DIAG_DIR}")
+
+    # ===== DIAG: read-only кол-во прокси в БД (до pre-flight) =====
+    await Diag.proxies(porster)
 
     # Startup pre-flight: одна строка в лог, НЕ блокирует scrape
     _log("startup pre-flight...")
