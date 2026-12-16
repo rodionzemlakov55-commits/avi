@@ -6,6 +6,7 @@ from aiogram import Bot
 from logic.Parser.monitor import monitor_loop
 from logic.Parser.refresh_cookies import main as refresh_loop
 from logic.Tg.Tg import create_bot, start_bot
+from system import Diag
 from system.Bd import porster
 from system.Detector import start_detector
 from system.Logger import get_logger
@@ -70,6 +71,9 @@ async def main() -> None:
 
     log.info("Запуск приложения")
     try:
+        # 0) Diag — один раз при старте (снимок cookies.json в лог)
+        Diag.setup()
+
         # 1) БД ПЕРВЫМ — до всех задач (refresh читает прокси из БД)
         log.info("Инициализация PostgreSQL")
         await porster.init()
@@ -89,6 +93,7 @@ async def main() -> None:
         log.exception("Критическая ошибка приложения")
         raise
     finally:
+        Diag.summary()
         if bot is not None:
             try:
                 await bot.session.close()
@@ -105,5 +110,7 @@ async def main() -> None:
 if __name__ == "__main__":
     try:
         asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("Остановка пользователем (Ctrl+C)")
     except KeyboardInterrupt:
         log.info("Остановка пользователем (Ctrl+C)")
