@@ -32,16 +32,19 @@ REFRESH_INTERVAL_MAX = 4200
 
 log = logging.getLogger("logic.Parser.refresh_cookies")
 
-
 async def _get_proxy() -> str | None:
-    """Берёт прокси из БД (тот же, что у бота)."""
     try:
+        # ===== ФИКС: auto-init БД, если не инициализирована =====
+        if porster._pool is None:
+            log.info("refresh_cookies: БД не инициализирована — init()")
+            await porster.init()
+
         proxies = await porster.get_free_proxies(limit=1)
         if proxies:
             log.info("refresh_cookies: прокси из БД")
             return proxies[0]
     except Exception as e:
-        log.warning("refresh_cookies: не удалось прочитать прокси из БД: %s", e)
+        log.warning("refresh_cookies: прокси из БД не получен: %s", e)
     log.warning("refresh_cookies: прокси в БД нет — Playwright с домашнего IP")
     return None
 
