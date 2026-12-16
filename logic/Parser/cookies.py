@@ -1,4 +1,4 @@
-"""Маскировка для avito_sdk: cookies + HEADERS, чтение cookies.json при каждом запросе."""
+"""Маскировка для avito_sdk: cookies + HEADERS + TLS, чтение cookies.json при каждом запросе."""
 
 import json
 from pathlib import Path
@@ -19,7 +19,7 @@ log = get_logger(__name__)
 
 COOKIES_FILE = Path(__file__).resolve().parent / "cookies.json"
 
-# Десктопный Chrome 124 Linux — консистентно с TLS (impersonate=chrome124 в SDK)
+# Десктопный Chrome 124 Linux — консистентно с TLS (impersonate=chrome124)
 HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
     "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -112,6 +112,14 @@ def _get_fresh_cookies() -> list[dict]:
 
 def _setup_auto_masking(client: AsyncAvitoClient) -> None:
     """Патчит transport ОДИН РАЗ. Cookies читаются из файла при КАЖДОМ запросе."""
+
+    # ===== ФИКС №1: TLS-отпечаток Chrome 124 =====
+    try:
+        client.transport.impersonate = "chrome124"
+        log.info("monitor: impersonate = chrome124 (desktop Linux)")
+    except Exception:
+        log.exception("monitor: не удалось установить impersonate")
+
     original_request = client.transport.request
 
     # первичная загрузка — если файла нет, пробуем fetch (ноутбук)
