@@ -12,10 +12,14 @@
 - Diag.transport() — снимок transport (impersonate, session и т.п.)
 - Diag.req()       — снимок исходящего запроса (cookie_n, ua, referer, sec-ch)
 - Diag.exception() — цепочка исключений + тело ответа 403/439
+
+Исправлено: COOKIES_FILE теперь /app/data/cookies.json (было /app/logic/Parser/cookies.json —
+монитор читал старый файл, refresh писал в новый, cookies не синхронизировались).
 """
 
 import importlib
 import json
+import os                          # ← БЫЛО ПРОПУЩЕНО
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -35,6 +39,7 @@ log = get_logger(__name__)
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 COOKIES_FILE = DATA_DIR / "cookies.json"
+
 # Десктопный Chrome 124 Linux — консистентно с TLS (impersonate=chrome124)
 HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
