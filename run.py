@@ -1,96 +1,173 @@
-"""Единая точка запуска Telegram-бота, мониторинга Авито и Detector."""
+"""Обновление cookies Avito через Playwright. Цикл раз в час.
+
+Playwright идёт ЧЕРЕЗ ТОТ ЖЕ прокси, что и бот → cookies от того же IP.
+"""
+
 import asyncio
+import json
+import logging
+import os
+import random
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
 
-from aiogram import Bot
+from playwright.async_api import async_playwright
 
-from logic.Parser.monitor import monitor_loop
-from logic.Parser.refresh_cookies import main as refresh_loop
-from logic.Tg.Tg import create_bot, start_bot
 from system.Bd import porster
-from system.Detector import start_detector
-from system.Logger import get_logger
-from system.conf.CONFIG import ADMIN_IDS
 
-log = get_logger(__name__)
+OUT_FILE = Path(os.getenv("DATA_DIR", "/app/data")) / "cookies.json"
+
+URL = "https://www.avito.ru/all/lichnye_veschi?q=iphone"
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+MAX_ATTEMPTS = 3
+RETRY_DELAY = 5
+MIN_COOKIES = 20
+
+REFRESH_INTERVAL_MIN = 3000
+REFRESH_INTERVAL_MAX = 4200
+
+log = logging.getLogger("logic.Parser.refresh_cookies")
 
 
-async def _run_component(name: str, component) -> None:
-    await component
-    raise RuntimeError(f"Фоновый компонент '{name}' завершился неожиданно")
+def _parse_proxy(proxy_url: str) -> dict:
+    """http://user:pass@host:port → {server, username, password}.
+
+    Playwright ждёт отдельные username/password, а не user:pass@ в URL.
+    """
+    p = urlparse(proxy_url)
+    result = {"server": f"{p.scheme}://{p.hostname}:{p.port}"}
+    if p.username:
+        result["username"] = p.username
+    if p.password:
+        result["password"] = p.password
+    return result
 
 
-async def _safe_refresh():
-    """Refresh cookies — не валит бота при ошибке."""
-    while True:
+async def _get_proxy() -> str | None:
+    """Берёт прокси из БД (тот же, что у бота)."""
+    try:
+        proxies = await porster.get_free_proxies(limit=1)
+        if proxies:
+            log.info("refresh_cookies: прокси из БД")
+            return proxies[0]
+    except Exception as e:
+        log.warning("refresh_cookies: не удалось прочитать прокси из БД: %s", e)
+    log.warning("refresh_cookies: прокси в БД нет — Playwright с домашнего IP")
+    return None
+
+
+async def _scrape() -> list[dict] | None:
+    proxy_url = await _get_proxy()
+
+    launch_kwargs = {
+        "headless": False,
+        "args": [
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-blink-features=AutomationControlled",
+            "--disable-gpu",
+        ],
+    }
+
+    if proxy_url:
+        # ===== ФИКС: разобрать URL на server/username/password =====
+        launch_kwargs["proxy"] = _parse_proxy(proxy_url)
+        log.info(
+            "refresh_cookies: Playwright через прокси %s",
+            launch_kwargs["proxy"]["server"],
+        )
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(**launch_kwargs)
         try:
-            await refresh_loop()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("cookies-refresher упал — перезапуск через 5 мин")
-            await asyncio.sleep(300)
-
-
-async def _run_application(bot: Bot) -> None:
-    async with asyncio.TaskGroup() as task_group:
-        task_group.create_task(
-            _run_component("telegram-polling", start_bot(bot)),
-            name="telegram-polling",
-        )
-        task_group.create_task(
-            _run_component("avito-monitor", monitor_loop(bot)),
-            name="avito-monitor",
-        )
-        task_group.create_task(
-            _safe_refresh(),
-            name="cookies-refresher",
-        )
-
-        if ADMIN_IDS:
-            task_group.create_task(
-                _run_component("error-detector", start_detector(bot)),
-                name="error-detector",
+            context = await browser.new_context(
+                user_agent=USER_AGENT,
+                locale="ru-RU",
+                timezone_id="Europe/Moscow",
+                viewport={"width": 1920, "height": 1080},
             )
-        else:
-            log.warning("Detector не запущен: ADMIN_ID не задан")
+            page = await context.new_page()
+            await page.goto(URL, wait_until="domcontentloaded", timeout=60_000)
+            await page.wait_for_timeout(8000)
+            cookies = await context.cookies()
+        finally:
+            await browser.close()
+
+    avito = [c for c in cookies if "avito" in c.get("domain", "").lower()]
+    if len(avito) < MIN_COOKIES:
+        return None
+
+    return [
+        {
+            "name": c["name"],
+            "value": c["value"],
+            "domain": c["domain"],
+            "path": c.get("path", "/"),
+            "secure": c.get("secure", False),
+            "httpOnly": c.get("httpOnly", False),
+            "sameSite": c.get("sameSite", "Lax"),
+            "expirationDate": c.get("expires", -1),
+        }
+        for c in avito
+    ]
+
+
+def _save_atomically(cookies: list[dict]) -> None:
+    OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = OUT_FILE.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(cookies, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    tmp.replace(OUT_FILE)
+
+
+def _log(msg: str) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+async def _refresh_once() -> bool:
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            cookies = await _scrape()
+            if cookies:
+                _save_atomically(cookies)
+                _log(f"OK: {len(cookies)} cookies → {OUT_FILE}")
+                return True
+            _log(f"attempt {attempt}/{MAX_ATTEMPTS}: <{MIN_COOKIES} cookies (капча?)")
+        except Exception as e:
+            _log(f"attempt {attempt}/{MAX_ATTEMPTS}: {type(e).__name__}: {e}")
+
+        if attempt < MAX_ATTEMPTS:
+            await asyncio.sleep(RETRY_DELAY)
+    return False
 
 
 async def main() -> None:
-    bot: Bot | None = None
+    OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _log(f"refresh_cookies: старт, файл {OUT_FILE}")
 
-    log.info("Запуск приложения")
-    try:
-        log.info("Инициализация PostgreSQL")
-        await porster.init()
-        log.info("PostgreSQL готов")
+    ok = await _refresh_once()
+    if not ok:
+        log.error("Playwright failed %dx — cookies.json НЕ обновлён", MAX_ATTEMPTS)
 
-        bot = create_bot()
-        log.info("Общий Telegram Bot создан")
+    while True:
+        sleep_sec = random.uniform(REFRESH_INTERVAL_MIN, REFRESH_INTERVAL_MAX)
+        _log(f"следующий refresh через {sleep_sec/60:.1f} мин")
+        await asyncio.sleep(sleep_sec)
 
-        await _run_application(bot)
-
-    except asyncio.CancelledError:
-        log.info("Получена отмена задач приложения")
-        raise
-    except Exception:
-        log.exception("Критическая ошибка приложения")
-        raise
-    finally:
-        if bot is not None:
-            try:
-                await bot.session.close()
-                log.info("Telegram-сессия закрыта")
-            except Exception:
-                log.exception("Ошибка при закрытии Telegram-сессии")
-        try:
-            await porster.close()
-        except Exception:
-            log.exception("Ошибка при закрытии PostgreSQL pool")
-        log.info("Приложение остановлено")
+        ok = await _refresh_once()
+        if not ok:
+            _log("refresh провалился — попробую через час")
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        log.info("Остановка пользователем (Ctrl+C)")
+        _log("остановлен (Ctrl+C)")
