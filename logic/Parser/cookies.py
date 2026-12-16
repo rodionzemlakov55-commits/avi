@@ -33,8 +33,8 @@ from system import Diag
 
 log = get_logger(__name__)
 
-COOKIES_FILE = Path(__file__).resolve().parent / "cookies.json"
-
+DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
+COOKIES_FILE = DATA_DIR / "cookies.json"
 # Десктопный Chrome 124 Linux — консистентно с TLS (impersonate=chrome124)
 HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
