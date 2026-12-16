@@ -102,16 +102,15 @@ def _extract_body(obj, max_len: int = 2000) -> str | None:
 
 
 def _looks_like_body(s: str) -> bool:
-    """Похоже ли на HTML/JSON/сообщение Avito."""
     if not isinstance(s, str) or len(s) < 50:
+        return False
+    if "Async HTTP request failed" in s or "RuntimeError(" in s:
         return False
     low = s.lower()
     return any(m in low for m in (
         "<html", "<!doctype", "доступ", "робот", "captcha", "challenge",
-        "blocked", "forbidden", "too many", "rate limit", '{"',
+        "forbidden", "too many", "rate limit", '{"',
     ))
-
-
 def exception(event: str, exc: BaseException, url: str | None = None) -> None:
     """Логирует цепочку исключений + пытается достать тело ответа 403/439."""
     chain = []
