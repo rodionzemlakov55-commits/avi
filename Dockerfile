@@ -4,11 +4,13 @@ WORKDIR /app
 
 ENV PIP_DEFAULT_TIMEOUT=120 PIP_RETRIES=10
 
-# ===== ФИКС: xvfb + xauth (для xvfb-run) + libatomic1 (для node) =====
+# ===== ФИКС: xvfb + xauth (для xvfb-run) + libatomic1 (для node) + git/ca-certificates для Avito-Parser =====
 RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     xauth \
     libatomic1 \
+    git \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt requirements.txt
@@ -61,6 +63,19 @@ RUN set -e && \
     echo 'Установка завершена'
 
 RUN python -c 'from aiogram.client.default import DefaultBotProperties; print("✅ aiogram 3.x")' 2>/dev/null || true
+
+# ===== Интеграция внешнего репозитория Avito-Parser =====
+RUN pip install --no-cache-dir uv && \
+    git clone https://github.com/mickberrad659-sketch/Avito-Parser.git /opt/Avito-Parser && \
+    cd /opt/Avito-Parser && \
+    if [ -f pyproject.toml ]; then \
+        uv pip install --system .; \
+    elif [ -f requirements.txt ]; then \
+        pip install --no-cache-dir -r requirements.txt; \
+    else \
+        echo "WARNING: Avito-Parser: не найден pyproject.toml или requirements.txt"; \
+    fi
+ENV PYTHONPATH="/opt/Avito-Parser:${PYTHONPATH}"
 
 # ===== Chromium для Playwright =====
 RUN playwright install chromium
