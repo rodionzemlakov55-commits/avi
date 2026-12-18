@@ -38,6 +38,7 @@ from system import Diag
 # ===== DATA_DIR =====
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 OUT_FILE = DATA_DIR / "cookies.json"
+TRIGGER_FILE = DATA_DIR / "cookies.refresh.trigger"
 DIAG_DIR = DATA_DIR / "diagnostics"
 
 URL = "https://www.avito.ru/all/lichnye_veschi?q=iphone"
