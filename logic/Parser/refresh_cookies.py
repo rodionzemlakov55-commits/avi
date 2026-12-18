@@ -38,7 +38,6 @@ from system import Diag
 # ===== DATA_DIR =====
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 OUT_FILE = DATA_DIR / "cookies.json"
-TRIGGER_FILE = DATA_DIR / "cookies.refresh.trigger"
 DIAG_DIR = DATA_DIR / "diagnostics"
 
 URL = "https://www.avito.ru/all/lichnye_veschi?q=iphone"
@@ -48,7 +47,7 @@ USER_AGENT = (
 )
 MAX_ATTEMPTS = 3
 RETRY_DELAY = 5
-MIN_COOKIES = 10
+MIN_COOKIES = 20
 
 REFRESH_INTERVAL_MIN = 3000
 REFRESH_INTERVAL_MAX = 4200
@@ -700,27 +699,11 @@ async def main() -> None:
                 REFRESH_INTERVAL_MIN, REFRESH_INTERVAL_MAX,
             )
             _log(f"следующий refresh через {sleep_sec/60:.1f} мин")
-
-            # ждём либо таймер, либо файл-триггер (проверка раз в 2 сек)
-            deadline = time.monotonic() + sleep_sec
-            triggered = False
-            while time.monotonic() < deadline:
-                if TRIGGER_FILE.exists():
-                    try:
-                        TRIGGER_FILE.unlink()
-                    except Exception:
-                        pass
-                    _log("trigger: внешний запрос на смену cookies")
-                    triggered = True
-                    break
-                await asyncio.sleep(2.0)
-
-            if not triggered:
-                _log("refresh по таймеру")
+            await asyncio.sleep(sleep_sec)
 
             ok = await _refresh_once()
             if not ok:
-                _log("refresh провалился — попробую позже")
+                _log("refresh провалился — попробую через час")
     finally:
         await _stop_local_proxy(server)
         _log("local-proxy остановлен")
