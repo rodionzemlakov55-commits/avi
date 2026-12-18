@@ -2,10 +2,8 @@
 Ротация прокси на 429/439/403 без cooldown и health-check."""
 from urllib.parse import urlparse
 import asyncio
-import os
 import random
 from datetime import datetime, timezone
-from pathlib import Path
 from aiogram import Bot
 from avito_sdk import AdsFilter, AsyncAvitoClient
 from .cookies import _setup_auto_masking
@@ -24,67 +22,39 @@ from system.conf.CONFIG import (
 
 log = get_logger(__name__)
 
-# ===== ТРИГГЕР ВНЕОЧЕРЕДНОЙ СМЕНЫ COOKIES =====
-TRIGGER_FILE = Path(os.getenv("DATA_DIR", "/app/data")) / "cookies.refresh.trigger"
-
-
-def _trigger_cookies_refresh() -> None:
-    """Ставит файл-триггер для refresh_cookies.py — тот обновит cookies.json."""
-    try:
-        TRIGGER_FILE.parent.mkdir(parents=True, exist_ok=True)
-        TRIGGER_FILE.touch()
-        log.info("monitor: запрошена внеочередная смена cookies")
-    except Exception as e:
-        log.warning("monitor: не удалось поставить trigger смены cookies: %s", e)
-
-
-# ===== ОРИГИНАЛЬНЫЕ (из конфига) — но с «полом» =====
 MIN_AGE_SEC            = MONITOR_MIN_AGE_SEC
 SEEN_LIMIT             = MONITOR_SEEN_LIMIT
 RATE_LIMIT_BACKOFF_SEC = MONITOR_RATE_LIMIT_BACKOFF_SEC
 
-# ===== ДОПОЛНЕНИЕ ИЗ ТЕСТА: пауза между поисками ≥105 сек (jitter) =====
 SEARCH_PAUSE_MIN = max(MONITOR_SEARCH_PAUSE_SEC, 105)
-SEARCH_PAUSE_MAX = SEARCH_PAUSE_MIN + 90                     # 105-195
+SEARCH_PAUSE_MAX = SEARCH_PAUSE_MIN + 90
 
-# После 429 — больше (дать IP отдохнуть)
 SEARCH_PAUSE_AFTER_429_MIN = 180
 SEARCH_PAUSE_AFTER_429_MAX = 300
 
-# Warmup перед циклом (циклы не ровно по часам)
 WARMUP_MIN = 5
 WARMUP_MAX = 30
 
-# Между циклами — jitter от конфига
 CHECK_INTERVAL_MIN = max(MONITOR_CHECK_INTERVAL_SEC, 720)
-CHECK_INTERVAL_MAX = CHECK_INTERVAL_MIN + 360                 # 720-1080
+CHECK_INTERVAL_MAX = CHECK_INTERVAL_MIN + 360
 
-# Scrape timeout — jitter с полом от конфига
 SCRAPE_TIMEOUT_MIN = max(MONITOR_SCRAPE_TIMEOUT_SEC, 75)
-SCRAPE_TIMEOUT_MAX = SCRAPE_TIMEOUT_MIN + 30                  # 75-105
+SCRAPE_TIMEOUT_MAX = SCRAPE_TIMEOUT_MIN + 30
 
-# Enrich timeout — jitter
 ENRICH_TIMEOUT_MIN = 35
 ENRICH_TIMEOUT_MAX = 55
 
-# Пауза перед КАЖДЫМ enrich — jitter
 ENRICH_PAUSE_MIN = 4.0
 ENRICH_PAUSE_MAX = 9.0
 
-# Верхняя граница на весь _process_search
 PROCESS_TIMEOUT = 300
 
-# HTTP-соединение в клиенте
 CLIENT_TIMEOUT = 30
 CLIENT_MAX_RETRIES = 1
 
-# ===== НОВОЕ: ротация прокси =====
-# Сколько раз пробуем сменить прокси на один поиск, прежде чем пропустить его.
 MAX_ROTATIONS_PER_SEARCH = 3
-# Сколько прокси тянем из БД за раз.
 PROXY_POOL_LIMIT = 10
 
-# Заголовки должны соответствовать Android Chrome 124.
 HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
     "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -101,18 +71,15 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-S908B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
 }
 
-# Временное состояние в RAM.
 _last_check: dict[int, datetime] = {}
 _seen: dict[int, set[str]] = {}
 
 
-# ===== JITTER-ХЕЛПЕРЫ =====
 def _jitter(min_sec: float, max_sec: float) -> float:
     return random.uniform(min_sec, max_sec)
 
 
 def _set_headers(client: AsyncAvitoClient) -> None:
-    """Попытка установить заголовки через transport SDK."""
     original_request = client.transport.request
 
     async def request_with_headers(method, url, headers=None, **kwargs):
@@ -150,9 +117,7 @@ def _remember(search_id: int, item_id: str) -> None:
         ids.pop()
 
 
-# ===== НОВОЕ: детектор «нужна ротация прокси» =====
 def _needs_rotation(exc: BaseException) -> bool:
-    """403/429/439 от Avito или сбой прокси → нужно менять IP."""
     cause = exc.__cause__ or exc
 
     status = getattr(cause, "status", None) or getattr(cause, "status_code", None)
@@ -175,13 +140,11 @@ def _needs_rotation(exc: BaseException) -> bool:
     return False
 
 
-# ===== БД: поиски и прокси =====
 async def _active_searches() -> list[dict]:
     return await oberkared.get_active_searches()
 
 
 async def _get_proxy_pool() -> list[str | None]:
-    """Пул прокси из БД. Если пусто/БД недоступна — [None] (свой IP)."""
     try:
         proxies = await porster.get_free_proxies(limit=PROXY_POOL_LIMIT)
     except Exception:
@@ -196,9 +159,7 @@ async def _get_proxy_pool() -> list[str | None]:
     return list(proxies)
 
 
-# ===== НОВОЕ: жизненный цикл клиента =====
 async def _create_client(proxy: str | None) -> AsyncAvitoClient:
-    """Создаёт и «входит» в новый клиент с заданным прокси + маскировкой."""
     client = AsyncAvitoClient(
         proxy=proxy,
         timeout=CLIENT_TIMEOUT,
@@ -221,14 +182,11 @@ async def _close_client(client: AsyncAvitoClient | None) -> None:
         log.exception("monitor: ошибка закрытия клиента")
 
 
-# ===== ОБРАБОТКА ОДНОГО ПОИСКА =====
 async def _process_search(
     bot: Bot,
     client: AsyncAvitoClient,
     row: dict,
 ) -> bool:
-    """True = всё чисто; False = был 429/439/403 → нужна ротация прокси."""
-
     search_id = int(row["search_id"])
     tg_id = int(row["tg_id"])
     url = str(row["url"] or "").strip()
@@ -237,7 +195,6 @@ async def _process_search(
         log.warning("monitor: у поиска %s пустая ссылка", search_id)
         return True
 
-    # ===== ТАЙМАУТ: scrape (jitter) =====
     scrape_timeout = _jitter(SCRAPE_TIMEOUT_MIN, SCRAPE_TIMEOUT_MAX)
     log.info("monitor: поиск %s — scrape (timeout=%.1f сек)", search_id, scrape_timeout)
     try:
@@ -265,7 +222,6 @@ async def _process_search(
     now = datetime.now(timezone.utc)
     checkpoint = _last_check.get(search_id)
 
-    # ПЕРВЫЙ ПРОХОД: тест-блок админам (как в оригинале)
     if checkpoint is None:
         if items:
             test_item = items[0]
@@ -319,7 +275,6 @@ async def _process_search(
             if enrich_blocked:
                 continue
 
-            # пауза 4-9 сек
             await asyncio.sleep(_jitter(ENRICH_PAUSE_MIN, ENRICH_PAUSE_MAX))
 
             enrich_timeout = _jitter(ENRICH_TIMEOUT_MIN, ENRICH_TIMEOUT_MAX)
@@ -427,7 +382,6 @@ async def _process_search(
     return not hit_rate_limit
 
 
-# ===== ФОНОВЫЙ ЦИКЛ =====
 async def monitor_loop(bot: Bot) -> None:
     log.info(
         "monitor: запущен | пауза между поисками=%d-%d сек | "
@@ -478,9 +432,7 @@ async def monitor_loop(bot: Bot) -> None:
                             break
 
                         search_id = row["search_id"]
-                        refresh_triggered = False  # один триггер на поиск
 
-                        # ===== ЦИКЛ РЕТРАЕВ С РОТАЦИЕЙ ПРОКСИ =====
                         for attempt in range(MAX_ROTATIONS_PER_SEARCH + 1):
                             try:
                                 ok = await asyncio.wait_for(
@@ -492,14 +444,14 @@ async def monitor_loop(bot: Bot) -> None:
                                     "monitor: таймаут обработки поиска %s (>%d сек)",
                                     search_id, PROCESS_TIMEOUT,
                                 )
-                                ok = True  # таймаут ≠ бан, не ротируем
+                                ok = True
                             except asyncio.CancelledError:
                                 raise
                             except Exception:
                                 log.exception(
                                     "monitor: ошибка поиска %s", search_id,
                                 )
-                                ok = True  # прочие ошибки не ротируем
+                                ok = True
 
                             if ok:
                                 break
@@ -510,11 +462,6 @@ async def monitor_loop(bot: Bot) -> None:
                                 search_id, attempt + 1,
                                 MAX_ROTATIONS_PER_SEARCH + 1,
                             )
-
-                            # ===== ТРИГГЕР СМЕНЫ COOKIES (один раз на поиск) =====
-                            if not refresh_triggered:
-                                _trigger_cookies_refresh()
-                                refresh_triggered = True
 
                             if attempt >= MAX_ROTATIONS_PER_SEARCH:
                                 log.warning(
@@ -548,9 +495,7 @@ async def monitor_loop(bot: Bot) -> None:
                                     "monitor: не удалось создать клиент на прокси #%d",
                                     proxy_idx + 1,
                                 )
-                                # client остаётся None → выйдем из цикла поисков
 
-                        # ===== ПАУЗА МЕЖДУ ПОИСКАМИ =====
                         if i < len(searches) - 1 and client is not None:
                             if total_429 > 0:
                                 pause = _jitter(
