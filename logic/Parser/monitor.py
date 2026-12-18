@@ -2,8 +2,10 @@
 Ротация прокси на 429/439/403 без cooldown и health-check."""
 from urllib.parse import urlparse
 import asyncio
+import os
 import random
 from datetime import datetime, timezone
+from pathlib import Path
 from aiogram import Bot
 from avito_sdk import AdsFilter, AsyncAvitoClient
 from .cookies import _setup_auto_masking
@@ -21,6 +23,20 @@ from system.conf.CONFIG import (
 )
 
 log = get_logger(__name__)
+
+# ===== ТРИГГЕР ВНЕОЧЕРЕДНОЙ СМЕНЫ COOKIES =====
+TRIGGER_FILE = Path(os.getenv("DATA_DIR", "/app/data")) / "cookies.refresh.trigger"
+
+
+def _trigger_cookies_refresh() -> None:
+    """Ставит файл-триггер для refresh_cookies.py — тот обновит cookies.json."""
+    try:
+        TRIGGER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        TRIGGER_FILE.touch()
+        log.info("monitor: запрошена внеочередная смена cookies")
+    except Exception as e:
+        log.warning("monitor: не удалось поставить trigger смены cookies: %s", e)
+
 
 # ===== ОРИГИНАЛЬНЫЕ (из конфига) — но с «полом» =====
 MIN_AGE_SEC            = MONITOR_MIN_AGE_SEC
@@ -192,7 +208,7 @@ async def _create_client(proxy: str | None) -> AsyncAvitoClient:
     )
     await client.__aenter__()
     _setup_auto_masking(client)
-   # _set_headers(client) для ебаната тупого это спецально 
+   # _set_headers(client) для ебаната тупого это спецально
     return client
 
 
@@ -462,6 +478,7 @@ async def monitor_loop(bot: Bot) -> None:
                             break
 
                         search_id = row["search_id"]
+                        refresh_triggered = False  # один триггер на поиск
 
                         # ===== ЦИКЛ РЕТРАЕВ С РОТАЦИЕЙ ПРОКСИ =====
                         for attempt in range(MAX_ROTATIONS_PER_SEARCH + 1):
@@ -493,6 +510,11 @@ async def monitor_loop(bot: Bot) -> None:
                                 search_id, attempt + 1,
                                 MAX_ROTATIONS_PER_SEARCH + 1,
                             )
+
+                            # ===== ТРИГГЕР СМЕНЫ COOKIES (один раз на поиск) =====
+                            if not refresh_triggered:
+                                _trigger_cookies_refresh()
+                                refresh_triggered = True
 
                             if attempt >= MAX_ROTATIONS_PER_SEARCH:
                                 log.warning(
