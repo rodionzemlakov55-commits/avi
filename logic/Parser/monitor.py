@@ -1,4 +1,5 @@
-"""Упрощённый мониторинг Avito для MVP. Схему PostgreSQL не меняет."""
+"""Упрощённый мониторинг Avito для MVP. Схему PostgreSQL не меняет.
+Ротация прокси на 429/439/403 без cooldown и health-check."""
 from urllib.parse import urlparse
 import asyncio
 import random
@@ -61,9 +62,11 @@ PROCESS_TIMEOUT = 300
 CLIENT_TIMEOUT = 30
 CLIENT_MAX_RETRIES = 1
 
-# Адаптив: 429 на >=N поисках → паузы ×M
-RATE_LIMIT_ADAPT_THRESHOLD = 2
-RATE_LIMIT_ADAPT_MULTIPLIER = 1.5
+# ===== НОВОЕ: ротация прокси =====
+# Сколько раз пробуем сменить прокси на один поиск, прежде чем пропустить его.
+MAX_ROTATIONS_PER_SEARCH = 3
+# Сколько прокси тянем из БД за раз.
+PROXY_POOL_LIMIT = 10
 
 # Заголовки должны соответствовать Android Chrome 124.
 HEADERS = {
@@ -131,47 +134,84 @@ def _remember(search_id: int, item_id: str) -> None:
         ids.pop()
 
 
-def _is_rate_limited(exc: BaseException) -> bool:
-    """429/439 от avito-sdk."""
+# ===== НОВОЕ: детектор «нужна ротация прокси» =====
+def _needs_rotation(exc: BaseException) -> bool:
+    """403/429/439 от Avito или сбой прокси → нужно менять IP."""
     cause = exc.__cause__ or exc
+
     status = getattr(cause, "status", None) or getattr(cause, "status_code", None)
-    if status == 429 or status == 439:
+    if status in (403, 429, 439):
         return True
+
     text = f"{exc} {cause}".lower()
-    if "429" in text or "439" in text or "rate limited" in text or "too many requests" in text:
+    if any(k in text for k in (
+        "429", "439", "403",
+        "rate limited", "too many requests", "forbidden",
+    )):
+        return True
+    if any(k in text for k in (
+        "proxy", "tunnel", "connection refused",
+        "connection reset", "connect timeout",
+    )):
         return True
     if isinstance(exc, RuntimeError) and "attempts" in text:
         return True
     return False
 
 
-# ===== БД: поиски и прокси (как в оригинале) =====
+# ===== БД: поиски и прокси =====
 async def _active_searches() -> list[dict]:
     return await oberkared.get_active_searches()
 
 
-async def _pick_proxy() -> str | None:
+async def _get_proxy_pool() -> list[str | None]:
+    """Пул прокси из БД. Если пусто/БД недоступна — [None] (свой IP)."""
     try:
-        proxies = await porster.get_free_proxies(limit=1)
+        proxies = await porster.get_free_proxies(limit=PROXY_POOL_LIMIT)
     except Exception:
         log.exception("monitor: не удалось прочитать proxies из БД")
-        return None
+        return [None]
 
-    if proxies:
-        log.info("monitor: использую прокси из БД")
-        return proxies[0]
+    if not proxies:
+        log.warning("monitor: прокси в БД нет — работаю со своего IP, жди 429")
+        return [None]
 
-    log.warning("monitor: прокси в БД нет — работаю со своего IP, жди 429")
-    return None
+    log.info("monitor: получено %d прокси из БД", len(proxies))
+    return list(proxies)
 
 
-# ===== ОБРАБОТКА ОДНОГО ПОИСКА (оригинал + bool + таймауты) =====
+# ===== НОВОЕ: жизненный цикл клиента =====
+async def _create_client(proxy: str | None) -> AsyncAvitoClient:
+    """Создаёт и «входит» в новый клиент с заданным прокси + маскировкой."""
+    client = AsyncAvitoClient(
+        proxy=proxy,
+        timeout=CLIENT_TIMEOUT,
+        max_retries=CLIENT_MAX_RETRIES,
+        tracker_db=None,
+        enable_tracking=False,
+    )
+    await client.__aenter__()
+    _setup_auto_masking(client)
+    _set_headers(client)
+    return client
+
+
+async def _close_client(client: AsyncAvitoClient | None) -> None:
+    if client is None:
+        return
+    try:
+        await client.__aexit__(None, None, None)
+    except Exception:
+        log.exception("monitor: ошибка закрытия клиента")
+
+
+# ===== ОБРАБОТКА ОДНОГО ПОИСКА =====
 async def _process_search(
     bot: Bot,
     client: AsyncAvitoClient,
     row: dict,
 ) -> bool:
-    """True = прошёл, False = 429 (для adaptive)."""
+    """True = всё чисто; False = был 429/439/403 → нужна ротация прокси."""
 
     search_id = int(row["search_id"])
     tg_id = int(row["tg_id"])
@@ -198,9 +238,11 @@ async def _process_search(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        if _is_rate_limited(exc):
-            # ===== ДОПОЛНЕНИЕ: НЕ sleep(600) — return False, adaptive сам разберётся =====
-            log.warning("monitor: 429 на поиске %s — пропуск", search_id)
+        if _needs_rotation(exc):
+            log.warning(
+                "monitor: поиск %s — 403/429 на scrape (%s), нужна ротация",
+                search_id, type(exc).__name__,
+            )
             return False
         raise
 
@@ -249,6 +291,7 @@ async def _process_search(
     seen_ids = _seen.get(search_id, set())
     enriched_dates = 0
     enrich_blocked = False
+    hit_rate_limit = False
 
     for item in items:
         item_id = _id(item)
@@ -260,10 +303,9 @@ async def _process_search(
             if enrich_blocked:
                 continue
 
-            # ===== ДОПОЛНЕНИЕ: пауза 4-9 сек (было 2.5-5.5) =====
+            # пауза 4-9 сек
             await asyncio.sleep(_jitter(ENRICH_PAUSE_MIN, ENRICH_PAUSE_MAX))
 
-            # ===== ДОПОЛНЕНИЕ: enrich timeout jitter (в оригинале — без) =====
             enrich_timeout = _jitter(ENRICH_TIMEOUT_MIN, ENRICH_TIMEOUT_MAX)
             try:
                 await asyncio.wait_for(
@@ -277,13 +319,17 @@ async def _process_search(
                 )
                 enrich_blocked = True
                 continue
+            except asyncio.CancelledError:
+                raise
             except Exception as enrich_exc:
-                if _is_rate_limited(enrich_exc):
+                if _needs_rotation(enrich_exc):
                     log.warning(
-                        "monitor: enrich 429/403 на поиске %s — прекращаю enrich",
+                        "monitor: enrich 403/429 на поиске %s — стоп enrich, "
+                        "сигнал ротации",
                         search_id,
                     )
                     enrich_blocked = True
+                    hit_rate_limit = True
                     continue
                 raise
 
@@ -301,17 +347,7 @@ async def _process_search(
     candidate_ids = set()
     missing_dates = 0
 
-    # first_seen_index — как в оригинале (мёртвый код, но оставил)
-    first_seen_index = next(
-        (
-            index
-            for index, item in enumerate(recent)
-            if _id(item) in seen_ids
-        ),
-        None,
-    )
-
-    for index, item in enumerate(recent):
+    for item in recent:
         item_id = _id(item)
         published = _date(item)
 
@@ -336,7 +372,6 @@ async def _process_search(
             missing_dates, search_id,
         )
 
-    # Отправка объявлений строго по одному (как в оригинале)
     all_ok = True
 
     for item_id, item in candidates:
@@ -373,25 +408,26 @@ async def _process_search(
             search_id, len(candidates),
         )
 
-    return True
+    return not hit_rate_limit
 
 
-# ===== ФОНОВЫЙ ЦИКЛ (оригинал + warmup + shuffle + adaptive) =====
+# ===== ФОНОВЫЙ ЦИКЛ =====
 async def monitor_loop(bot: Bot) -> None:
     log.info(
         "monitor: запущен | пауза между поисками=%d-%d сек | "
         "между циклами=%d-%d сек | retries=%d | "
-        "scrape timeout=%d-%d | enrich timeout=%d-%d",
+        "scrape timeout=%d-%d | enrich timeout=%d-%d | "
+        "ротаций на поиск=%d | пул прокси=%d",
         SEARCH_PAUSE_MIN, SEARCH_PAUSE_MAX,
         CHECK_INTERVAL_MIN, CHECK_INTERVAL_MAX,
         CLIENT_MAX_RETRIES,
         SCRAPE_TIMEOUT_MIN, SCRAPE_TIMEOUT_MAX,
         ENRICH_TIMEOUT_MIN, ENRICH_TIMEOUT_MAX,
+        MAX_ROTATIONS_PER_SEARCH, PROXY_POOL_LIMIT,
     )
 
     while True:
         try:
-            # ===== ДОПОЛНЕНИЕ: warmup 5-30 сек =====
             warmup = _jitter(WARMUP_MIN, WARMUP_MAX)
             log.info("monitor: warmup %.1f сек", warmup)
             await asyncio.sleep(warmup)
@@ -399,71 +435,115 @@ async def monitor_loop(bot: Bot) -> None:
             searches = await _active_searches()
 
             if searches:
-                # ===== ДОПОЛНЕНИЕ: shuffle порядок =====
                 random.shuffle(searches)
                 log.info(
                     "monitor: порядок поисков — %s",
                     [s["search_id"] for s in searches],
                 )
 
-                proxy = await _pick_proxy()
+                proxies = await _get_proxy_pool()
+                proxy_idx = 0
+                client = None
+                total_429 = 0
 
-                async with AsyncAvitoClient(
-                    proxy=proxy,
-                    timeout=CLIENT_TIMEOUT,
-                    max_retries=CLIENT_MAX_RETRIES,
-                    tracker_db=None,
-                    enable_tracking=False,
-                ) as client:
-                    _setup_auto_masking(client)
-
-                    rate_limited_count = 0
+                try:
+                    client = await _create_client(proxies[proxy_idx])
+                    log.info(
+                        "monitor: стартовый прокси — %s",
+                        "свой IP" if proxies[proxy_idx] is None
+                        else f"#{proxy_idx + 1}",
+                    )
 
                     for i, row in enumerate(searches):
-                        try:
-                            # ===== ДОПОЛНЕНИЕ: таймаут на весь _process_search =====
-                            ok = await asyncio.wait_for(
-                                _process_search(bot, client, row),
-                                timeout=PROCESS_TIMEOUT,
-                            )
-                            if not ok:
-                                rate_limited_count += 1
-                        except asyncio.TimeoutError:
+                        if client is None:
                             log.warning(
-                                "monitor: таймаут обработки поиска %s (>%d сек)",
-                                row["search_id"], PROCESS_TIMEOUT,
+                                "monitor: клиент недоступен — пропуск оставшихся поисков"
                             )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception:
-                            log.exception(
-                                "monitor: ошибка поиска %s",
-                                row["search_id"],
+                            break
+
+                        search_id = row["search_id"]
+
+                        # ===== ЦИКЛ РЕТРАЕВ С РОТАЦИЕЙ ПРОКСИ =====
+                        for attempt in range(MAX_ROTATIONS_PER_SEARCH + 1):
+                            try:
+                                ok = await asyncio.wait_for(
+                                    _process_search(bot, client, row),
+                                    timeout=PROCESS_TIMEOUT,
+                                )
+                            except asyncio.TimeoutError:
+                                log.warning(
+                                    "monitor: таймаут обработки поиска %s (>%d сек)",
+                                    search_id, PROCESS_TIMEOUT,
+                                )
+                                ok = True  # таймаут ≠ бан, не ротируем
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                log.exception(
+                                    "monitor: ошибка поиска %s", search_id,
+                                )
+                                ok = True  # прочие ошибки не ротируем
+
+                            if ok:
+                                break
+
+                            total_429 += 1
+                            log.warning(
+                                "monitor: поиск %s — 403/429 (attempt %d/%d)",
+                                search_id, attempt + 1,
+                                MAX_ROTATIONS_PER_SEARCH + 1,
                             )
 
-                        # ===== ДОПОЛНЕНИЕ: пауза между поисками (jitter + adaptive) =====
-                        if i < len(searches) - 1:
-                            mult = (
-                                RATE_LIMIT_ADAPT_MULTIPLIER
-                                if rate_limited_count >= RATE_LIMIT_ADAPT_THRESHOLD
-                                else 1.0
+                            if attempt >= MAX_ROTATIONS_PER_SEARCH:
+                                log.warning(
+                                    "monitor: поиск %s — исчерпан лимит ротаций (%d), пропуск",
+                                    search_id, MAX_ROTATIONS_PER_SEARCH,
+                                )
+                                break
+
+                            next_idx = (proxy_idx + 1) % len(proxies)
+                            if next_idx == proxy_idx:
+                                log.warning(
+                                    "monitor: поиск %s — прокси для ротации нет "
+                                    "(в БД один/ноль), пропуск",
+                                    search_id,
+                                )
+                                break
+
+                            proxy_idx = next_idx
+                            log.info(
+                                "monitor: поиск %s — ротация прокси на #%d",
+                                search_id, proxy_idx + 1,
                             )
 
-                            if rate_limited_count > 0:
+                            await _close_client(client)
+                            client = None
+
+                            try:
+                                client = await _create_client(proxies[proxy_idx])
+                            except Exception:
+                                log.exception(
+                                    "monitor: не удалось создать клиент на прокси #%d",
+                                    proxy_idx + 1,
+                                )
+                                # client остаётся None → выйдем из цикла поисков
+
+                        # ===== ПАУЗА МЕЖДУ ПОИСКАМИ =====
+                        if i < len(searches) - 1 and client is not None:
+                            if total_429 > 0:
                                 pause = _jitter(
                                     SEARCH_PAUSE_AFTER_429_MIN,
                                     SEARCH_PAUSE_AFTER_429_MAX,
-                                ) * mult
+                                )
                                 log.info(
-                                    "monitor: пауза %.1f сек после 429 "
-                                    "(mult=%.1f) перед поиском %s",
-                                    pause, mult, searches[i + 1]["search_id"],
+                                    "monitor: пауза %.1f сек после 429 перед поиском %s",
+                                    pause, searches[i + 1]["search_id"],
                                 )
                             else:
                                 pause = _jitter(
                                     SEARCH_PAUSE_MIN,
                                     SEARCH_PAUSE_MAX,
-                                ) * mult
+                                )
                                 log.info(
                                     "monitor: пауза %.1f сек перед поиском %s",
                                     pause, searches[i + 1]["search_id"],
@@ -471,16 +551,19 @@ async def monitor_loop(bot: Bot) -> None:
 
                             await asyncio.sleep(pause)
 
-                    if rate_limited_count:
+                    if total_429:
                         log.warning(
-                            "monitor: цикл завершён, 429 на %d/%d поисках",
-                            rate_limited_count, len(searches),
+                            "monitor: цикл завершён, 403/429 на %d попытках",
+                            total_429,
                         )
                     else:
                         log.info(
-                            "monitor: цикл завершён БЕЗ 429 (%d поисков)",
+                            "monitor: цикл завершён БЕЗ 403/429 (%d поисков)",
                             len(searches),
                         )
+
+                finally:
+                    await _close_client(client)
 
             else:
                 log.debug("monitor: активных поисков нет")
@@ -491,7 +574,6 @@ async def monitor_loop(bot: Bot) -> None:
         except Exception:
             log.exception("monitor: ошибка цикла")
 
-        # ===== ДОПОЛНЕНИЕ: пауза между циклами (jitter) =====
         sleep_between = _jitter(CHECK_INTERVAL_MIN, CHECK_INTERVAL_MAX)
         log.info("monitor: пауза %.0f сек до следующего цикла", sleep_between)
         await asyncio.sleep(sleep_between)
