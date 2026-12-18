@@ -192,7 +192,7 @@ async def _create_client(proxy: str | None) -> AsyncAvitoClient:
     )
     await client.__aenter__()
     _setup_auto_masking(client)
-    _set_headers(client)
+   # _set_headers(client) для ебаната тупого это спецально 
     return client
 
 
