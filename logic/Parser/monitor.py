@@ -1,7 +1,9 @@
 """Упрощённый мониторинг Avito для MVP. Схему PostgreSQL не меняет.
-Ротация прокси на 429/439/403 без cooldown и health-check."""
+Ротация прокси на 429/439/403 без cooldown и health-check.
+Интеграция с внешним Avito-Parser для решения капчи (PoW/QRATOR/GeeTest)."""
 from urllib.parse import urlparse
 import asyncio
+import inspect  # === NEW
 import random
 from datetime import datetime, timezone
 from aiogram import Bot
@@ -54,6 +56,10 @@ CLIENT_MAX_RETRIES = 1
 
 MAX_ROTATIONS_PER_SEARCH = 3
 PROXY_POOL_LIMIT = 10
+
+# === NEW: лимиты для попыток решения капчи через Avito-Parser ===
+CAPTCHA_SOLVE_MAX_ATTEMPTS = 2
+CAPTCHA_SOLVE_TIMEOUT_SEC = 180
 
 HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
@@ -138,6 +144,263 @@ def _needs_rotation(exc: BaseException) -> bool:
     if isinstance(exc, RuntimeError) and "attempts" in text:
         return True
     return False
+
+
+# =====================================================================
+# === NEW: интеграция внешнего Avito-Parser для решения капчи ===
+# =====================================================================
+
+def _normalize_cookies(raw) -> dict:
+    """Приводит cookies из любого формата к {name: value}.
+
+    Поддерживает:
+      - dict {name: value}
+      - dict {cookies: [...]} / {cookies: {name: value}}
+      - list [{name, value}, ...] (browser export)
+      - dict {name: {value: ...}} (browser storage)
+      - JSON-строку
+    """
+    if not raw:
+        return {}
+    if isinstance(raw, str):
+        try:
+            import json
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    if isinstance(raw, dict):
+        # Оборачивающий ключ 'cookies'
+        if "cookies" in raw and isinstance(raw["cookies"], (list, dict)):
+            return _normalize_cookies(raw["cookies"])
+        result: dict[str, str] = {}
+        for k, v in raw.items():
+            if isinstance(v, dict) and "value" in v:
+                result[str(k)] = str(v["value"])
+            elif isinstance(v, (str, int, float)):
+                result[str(k)] = str(v)
+        return result
+    if isinstance(raw, list):
+        result: dict[str, str] = {}
+        for item in raw:
+            if isinstance(item, dict):
+                name = item.get("name") or item.get("Name")
+                value = item.get("value") or item.get("Value")
+                if name and value is not None:
+                    result[str(name)] = str(value)
+        return result
+    return {}
+
+
+def _get_cookie_container(client):
+    """Ищет контейнер cookies на клиенте (curl_cffi Cookies)."""
+    for path in (
+        ("transport", "cookies"),
+        ("transport", "session", "cookies"),
+        ("transport", "client", "cookies"),
+        ("session", "cookies"),
+        ("cookies",),
+    ):
+        obj = client
+        ok = True
+        for attr in path:
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                ok = False
+                break
+        if ok:
+            return obj
+    return None
+
+
+async def _get_client_cookies(client) -> dict:
+    """Извлекает текущие cookies с клиента."""
+    try:
+        container = _get_cookie_container(client)
+        if container is None:
+            return {}
+        if hasattr(container, "get_dict"):
+            try:
+                return dict(container.get_dict())
+            except Exception:
+                pass
+        if hasattr(container, "items"):
+            return {str(k): str(v) for k, v in container.items()}
+    except Exception:
+        log.exception("monitor: ошибка извлечения cookies клиента")
+    return {}
+
+
+async def _apply_cookies(client, cookies: dict) -> int:
+    """Применяет cookies к транспорту клиента. Возвращает число применённых."""
+    if not cookies:
+        return 0
+    container = _get_cookie_container(client)
+    if container is None:
+        log.warning("monitor: не найден контейнер cookies на клиенте")
+        return 0
+    applied = 0
+    for name, value in cookies.items():
+        if not name:
+            continue
+        try:
+            if hasattr(container, "set"):
+                container.set(str(name), str(value))
+            else:
+                container[str(name)] = str(value)
+            applied += 1
+        except Exception:
+            log.exception("monitor: не удалось применить cookie %s", name)
+    return applied
+
+
+async def _invoke_solver(solver, cookies: dict, url: str = ""):
+    """Вызывает функцию решения из avito_parser с гибкой сигнатурой.
+
+    Пробует: solver(cookies=..., url=...) -> solver(cookies=...) -> solver().
+    Поддерживает sync и async функции.
+    """
+    def _call():
+        try:
+            return solver(cookies=cookies, url=url)
+        except TypeError:
+            try:
+                return solver(cookies=cookies)
+            except TypeError:
+                return solver()
+
+    if inspect.iscoroutinefunction(solver):
+        return await _call()
+
+    result = await asyncio.to_thread(_call)
+    if inspect.iscoroutine(result):
+        result = await result
+    return result
+
+
+async def _try_solve_captcha(client, search_id: int, url: str = "") -> bool:
+    """Пытается решить капчу Avito через внешний Avito-Parser.
+
+    Возвращает True, если удалось получить и применить cookies.
+    """
+    try:
+        import avito_parser  # noqa: F401
+    except ImportError:
+        log.warning(
+            "monitor: Avito-Parser не установлен — капча не решается, "
+            "работает только ротация прокси"
+        )
+        return False
+
+    # Ищем точку входа среди типичных имён экспортов
+    solver = None
+    solver_name = None
+    for name in (
+        "solve_captcha",
+        "solve_captcha_for_url",
+        "solve",
+        "run",
+        "run_solver",
+        "run_avito_parser",
+    ):
+        fn = getattr(avito_parser, name, None)
+        if callable(fn):
+            solver = fn
+            solver_name = name
+            break
+
+    if solver is None:
+        log.warning(
+            "monitor: Avito-Parser не экспортирует функцию решения "
+            "(проверь экспорты модуля avito_parser)"
+        )
+        return False
+
+    current_cookies = await _get_client_cookies(client)
+
+    try:
+        result = await asyncio.wait_for(
+            _invoke_solver(solver, current_cookies, url),
+            timeout=CAPTCHA_SOLVE_TIMEOUT_SEC,
+        )
+    except asyncio.TimeoutError:
+        log.warning(
+            "monitor: Avito-Parser таймаут (>%d сек) на поиске %s",
+            CAPTCHA_SOLVE_TIMEOUT_SEC, search_id,
+        )
+        return False
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception(
+            "monitor: ошибка Avito-Parser (%s) на поиске %s",
+            solver_name, search_id,
+        )
+        return False
+
+    # Разбираем результат: dict / объект с .cookies / путь к JSON / True
+    new_cookies: dict = {}
+
+    if isinstance(result, dict):
+        new_cookies = result.get("cookies", result)
+    elif hasattr(result, "cookies"):
+        cookies_attr = getattr(result, "cookies")
+        if isinstance(cookies_attr, (dict, list)):
+            new_cookies = cookies_attr
+    elif isinstance(result, str):
+        # Путь к JSON-файлу
+        try:
+            import json
+            with open(result, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                new_cookies = data.get("cookies", data)
+        except Exception:
+            log.exception("monitor: не удалось прочитать JSON из %s", result)
+    elif result is True:
+        # Солвер сохранил cookies сам — пробуем штатные лоадеры
+        for loader_name in ("load_cookies", "get_cookies", "read_cookies"):
+            loader = getattr(avito_parser, loader_name, None)
+            if callable(loader):
+                try:
+                    loaded = loader()
+                    if inspect.isawaitable(loaded):
+                        loaded = await loaded
+                    if isinstance(loaded, (dict, list)):
+                        new_cookies = loaded
+                        break
+                except Exception:
+                    log.exception(
+                        "monitor: ошибка вызова %s", loader_name,
+                    )
+
+    new_cookies = _normalize_cookies(new_cookies)
+
+    if not new_cookies:
+        log.warning(
+            "monitor: Avito-Parser вернул пустые cookies на поиске %s",
+            search_id,
+        )
+        return False
+
+    applied = await _apply_cookies(client, new_cookies)
+    if applied > 0:
+        log.info(
+            "monitor: поиск %s — капча решена через Avito-Parser, "
+            "применено cookies: %d",
+            search_id, applied,
+        )
+        return True
+
+    log.warning(
+        "monitor: Avito-Parser вернул %d cookies, но ни одно не применилось",
+        len(new_cookies),
+    )
+    return False
+
+
+# =====================================================================
+# === конец блока интеграции Avito-Parser ===
+# =====================================================================
 
 
 async def _active_searches() -> list[dict]:
@@ -387,13 +650,15 @@ async def monitor_loop(bot: Bot) -> None:
         "monitor: запущен | пауза между поисками=%d-%d сек | "
         "между циклами=%d-%d сек | retries=%d | "
         "scrape timeout=%d-%d | enrich timeout=%d-%d | "
-        "ротаций на поиск=%d | пул прокси=%d",
+        "ротаций на поиск=%d | пул прокси=%d | "
+        "капча: Avito-Parser (макс. попыток=%d, таймаут=%d сек)",
         SEARCH_PAUSE_MIN, SEARCH_PAUSE_MAX,
         CHECK_INTERVAL_MIN, CHECK_INTERVAL_MAX,
         CLIENT_MAX_RETRIES,
         SCRAPE_TIMEOUT_MIN, SCRAPE_TIMEOUT_MAX,
         ENRICH_TIMEOUT_MIN, ENRICH_TIMEOUT_MAX,
         MAX_ROTATIONS_PER_SEARCH, PROXY_POOL_LIMIT,
+        CAPTCHA_SOLVE_MAX_ATTEMPTS, CAPTCHA_SOLVE_TIMEOUT_SEC,
     )
 
     while True:
@@ -432,8 +697,21 @@ async def monitor_loop(bot: Bot) -> None:
                             break
 
                         search_id = row["search_id"]
+                        search_url = str(row.get("url") or "").strip()
 
-                        for attempt in range(MAX_ROTATIONS_PER_SEARCH + 1):
+                        # === MODIFIED: while-цикл с раздельными счётчиками
+                        # ротаций и попыток решения капчи ===
+                        rotation_attempt = 0
+                        captcha_attempts = 0
+
+                        while rotation_attempt <= MAX_ROTATIONS_PER_SEARCH:
+                            if client is None:
+                                log.warning(
+                                    "monitor: поиск %s — клиент недоступен, пропуск",
+                                    search_id,
+                                )
+                                break
+
                             try:
                                 ok = await asyncio.wait_for(
                                     _process_search(bot, client, row),
@@ -458,12 +736,41 @@ async def monitor_loop(bot: Bot) -> None:
 
                             total_429 += 1
                             log.warning(
-                                "monitor: поиск %s — 403/429 (attempt %d/%d)",
-                                search_id, attempt + 1,
+                                "monitor: поиск %s — 403/429 "
+                                "(ротация %d/%d, капча %d/%d)",
+                                search_id,
+                                rotation_attempt + 1,
                                 MAX_ROTATIONS_PER_SEARCH + 1,
+                                captcha_attempts,
+                                CAPTCHA_SOLVE_MAX_ATTEMPTS,
                             )
 
-                            if attempt >= MAX_ROTATIONS_PER_SEARCH:
+                            # === NEW: сначала пробуем решить капчу через Avito-Parser.
+                            # Решение капчи НЕ расходует лимит ротаций.
+                            if (
+                                captcha_attempts < CAPTCHA_SOLVE_MAX_ATTEMPTS
+                                and client is not None
+                            ):
+                                captcha_attempts += 1
+                                solved = await _try_solve_captcha(
+                                    client, search_id, search_url,
+                                )
+                                if solved:
+                                    log.info(
+                                        "monitor: поиск %s — капча решена "
+                                        "(попытка %d/%d), повтор без ротации прокси",
+                                        search_id,
+                                        captcha_attempts,
+                                        CAPTCHA_SOLVE_MAX_ATTEMPTS,
+                                    )
+                                    # повторяем тот же поиск на том же прокси,
+                                    # НЕ инкрементируя rotation_attempt
+                                    continue
+
+                            # === Ротация прокси (оригинальная логика) ===
+                            rotation_attempt += 1
+
+                            if rotation_attempt > MAX_ROTATIONS_PER_SEARCH:
                                 log.warning(
                                     "monitor: поиск %s — исчерпан лимит ротаций (%d), пропуск",
                                     search_id, MAX_ROTATIONS_PER_SEARCH,
