@@ -721,6 +721,9 @@ async def main() -> None:
             ok = await _refresh_once()
             if not ok:
                 _log("refresh провалился — попробую позже")
+    finally:
+        await _stop_local_proxy(server)
+        _log("local-proxy остановлен")
 
 
 if __name__ == "__main__":
