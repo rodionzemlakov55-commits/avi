@@ -700,14 +700,27 @@ async def main() -> None:
                 REFRESH_INTERVAL_MIN, REFRESH_INTERVAL_MAX,
             )
             _log(f"следующий refresh через {sleep_sec/60:.1f} мин")
-            await asyncio.sleep(sleep_sec)
+
+            # ждём либо таймер, либо файл-триггер (проверка раз в 2 сек)
+            deadline = time.monotonic() + sleep_sec
+            triggered = False
+            while time.monotonic() < deadline:
+                if TRIGGER_FILE.exists():
+                    try:
+                        TRIGGER_FILE.unlink()
+                    except Exception:
+                        pass
+                    _log("trigger: внешний запрос на смену cookies")
+                    triggered = True
+                    break
+                await asyncio.sleep(2.0)
+
+            if not triggered:
+                _log("refresh по таймеру")
 
             ok = await _refresh_once()
             if not ok:
-                _log("refresh провалился — попробую через час")
-    finally:
-        await _stop_local_proxy(server)
-        _log("local-proxy остановлен")
+                _log("refresh провалился — попробую позже")
 
 
 if __name__ == "__main__":
