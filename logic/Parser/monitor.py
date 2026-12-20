@@ -667,6 +667,7 @@ async def _process_search(
 
 
 async def monitor_loop(bot: Bot) -> None:
+    global _sticky_proxy, _restricted_count
     log.info(
         "monitor: запущен на Camoucat | пауза между поисками=%d-%d сек | "
         "между циклами=%d-%d сек | scrape timeout=%d-%d сек | "
