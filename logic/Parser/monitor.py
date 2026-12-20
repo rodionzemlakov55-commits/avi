@@ -3,15 +3,14 @@
 Сохраняет интеграцию релиза с PostgreSQL и Telegram.
 CAPTCHA solver отключён.
 
-При сетевой ошибке, тайм-ауте или отсутствии HTML выполняется
-ровно одна резервная загрузка через другой прокси из БД.
-
-HTTP 403/429/439 считаются ограничением доступа:
-текущий цикл запросов прекращается.
+При сетевом сбое, тайм-ауте или отсутствии HTML выполняется ровно
+одна резервная загрузка через другой прокси из PostgreSQL.
+HTTP 403/429/439 обрабатываются как ограничения доступа:
+текущий цикл запросов прекращается и выдерживается пауза.
 """
 
 import asyncio
-import logging
+import inspect
 import random
 import re
 from datetime import datetime, timezone
@@ -26,7 +25,10 @@ from logic.Tg.usersparser import send_new_item
 from system.Bd import oberkared, porster
 from system.Logger import get_logger
 from system.conf.CONFIG import (
-    MONITOR_MIN_AGE_SEC,
+    MONITOR_CHECK_INTERVAL_SEC,
+    MONITOR_RATE_LIMIT_BACKOFF_SEC,
+    MONITOR_SCRAPE_TIMEOUT_SEC,
+    MONITOR_SEARCH_PAUSE_SEC,
     MONITOR_SEEN_LIMIT,
 )
 
@@ -35,52 +37,34 @@ log = get_logger(__name__)
 
 
 # ============================================================
-# НАСТРОЙКИ МОНИТОРИНГА
+# НАСТРОЙКИ — значения тестового монитора
 # ============================================================
 
 HEADLESS = True
-
-# Avito использует московское время в отображаемых датах.
 AVITO_TZ = ZoneInfo("Europe/Moscow")
 
-# Жёсткое ограничение: не отправлять объявления старше 20 минут.
-# CONFIG может сделать окно строже, но не может увеличить его.
-MIN_AGE_SEC = max(
-    0,
-    min(20 * 60, int(MONITOR_MIN_AGE_SEC)),
-)
-
+# Жёсткое правило: всегда 20 минут, без расширения age_window.
+MIN_AGE_SEC = 1200
 SEEN_LIMIT = max(1, int(MONITOR_SEEN_LIMIT))
 
-# Параметры из тестового монитора.
-SEARCH_PAUSE_MIN = 105
-SEARCH_PAUSE_MAX = 195
+SEARCH_PAUSE_MIN = max(int(MONITOR_SEARCH_PAUSE_SEC), 105)
+SEARCH_PAUSE_MAX = SEARCH_PAUSE_MIN + 90
 
-CHECK_INTERVAL_MIN = 720
-CHECK_INTERVAL_MAX = 1080
+CHECK_INTERVAL_MIN = max(int(MONITOR_CHECK_INTERVAL_SEC), 720)
+CHECK_INTERVAL_MAX = CHECK_INTERVAL_MIN + 360
 
 WARMUP_MIN = 5
 WARMUP_MAX = 30
 
-SCRAPE_TIMEOUT_MIN = 75
-SCRAPE_TIMEOUT_MAX = 105
-
+SCRAPE_TIMEOUT_MIN = max(int(MONITOR_SCRAPE_TIMEOUT_SEC), 75)
+SCRAPE_TIMEOUT_MAX = SCRAPE_TIMEOUT_MIN + 30
 PROCESS_TIMEOUT = 300
 
-# Прокси.
 PROXY_POOL_LIMIT = 10
+PROXY_FALLBACK_ATTEMPTS = 1  # ровно одна резервная попытка при сетевом сбое
 
-# Ровно одна резервная попытка при сетевой ошибке.
-PROXY_FALLBACK_ATTEMPTS = 1
-
-# Пауза после HTTP 403/429/439.
-RATE_LIMIT_PAUSE_MIN = 180
-RATE_LIMIT_PAUSE_MAX = 300
-
-
-# ============================================================
-# СТАТУСЫ ЗАГРУЗКИ
-# ============================================================
+RATE_LIMIT_PAUSE_MIN = max(180, int(MONITOR_RATE_LIMIT_BACKOFF_SEC))
+RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 
 FETCH_OK = "ok"
 FETCH_NETWORK_ERROR = "network_error"
@@ -89,12 +73,11 @@ FETCH_ERROR = "error"
 
 
 # ============================================================
-# СТАТИСТИКА
+# СТАТИСТИКА И СОСТОЯНИЕ
 # ============================================================
 
-# capcha_* оставлены для совместимости с otchet.py.
-# CAPTCHA solver при этом нигде не вызывается.
-
+# capcha_* оставлены для совместимости с существующим otchet.py.
+# Никакой CAPTCHA solver не импортируется и не вызывается.
 _stats = {
     "avito_errors": 0,
     "capcha_attempts": 0,
@@ -109,6 +92,10 @@ _stats = {
 _last_check: dict[int, datetime] = {}
 _seen: dict[int, set[str]] = {}
 
+# Состояние смены прокси по HTTP-ограничениям.
+_sticky_proxy: str | None = None
+_restricted_count: int = 0
+
 
 # ============================================================
 # ОБЩИЕ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
@@ -119,37 +106,27 @@ def _jitter(min_sec: float, max_sec: float) -> float:
     return random.uniform(min_sec, max_sec)
 
 
-def _value(
-    item: Any,
-    *names: str,
-    default: Any = None,
-) -> Any:
-    """Читает поле из dict или объекта."""
-
+def _value(item: Any, *names: str, default: Any = None) -> Any:
+    """Читает поле из dict или объекта парсера."""
     for name in names:
         if isinstance(item, dict):
             value = item.get(name)
         else:
             value = getattr(item, name, None)
-
         if value is not None and value != "":
             return value
-
     return default
 
 
 class ParserItem(dict):
-    """Словарь объявления с доступом к полям через атрибуты."""
+    """Словарь объявления с совместимостью доступа через атрибуты."""
 
     def __getattr__(self, name: str) -> Any:
         aliases = {
             "item_id": "id",
             "price_string": "price",
-            "published_at": "published_at",
         }
-
         key = aliases.get(name, name)
-
         try:
             return self[key]
         except KeyError:
@@ -157,117 +134,67 @@ class ParserItem(dict):
 
 
 def _as_item(item: Any) -> ParserItem:
-    """Приводит результат парсера к единому формату."""
-
     if isinstance(item, ParserItem):
         return item
-
     if isinstance(item, dict):
         return ParserItem(item)
 
     data: dict[str, Any] = {}
-
-    fields = (
-        "id",
-        "item_id",
-        "title",
-        "price",
-        "price_string",
-        "description",
-        "url",
-        "published_at",
-        "created_at",
-        "date",
-    )
-
-    for key in fields:
+    for key in (
+        "id", "item_id", "title", "price", "price_string",
+        "description", "url", "published_at", "created_at", "date",
+    ):
         value = getattr(item, key, None)
-
         if value is not None:
             data[key] = value
-
     return ParserItem(data)
 
 
 def _id(item: Any) -> str:
     value = _value(item, "id", "item_id")
-
-    if value is None:
-        return ""
-
-    return str(value).strip()
-
-
-# ============================================================
-# ОБРАБОТКА ДАТЫ ПУБЛИКАЦИИ
-# ============================================================
+    return str(value).strip() if value is not None else ""
 
 
 def _parse_datetime(value: Any) -> datetime | None:
-    """Преобразует дату объявления в timezone-aware UTC datetime."""
-
+    """Нормализует datetime, ISO-строку или Unix timestamp в UTC."""
     if isinstance(value, datetime):
         parsed = value
-
     elif isinstance(value, (int, float)):
-        # Unix timestamp: секунды или миллисекунды.
         timestamp = float(value)
-
         if timestamp > 10_000_000_000:
             timestamp /= 1000
-
         try:
-            parsed = datetime.fromtimestamp(
-                timestamp,
-                tz=timezone.utc,
-            )
+            parsed = datetime.fromtimestamp(timestamp, tz=timezone.utc)
         except (OverflowError, OSError, ValueError):
             return None
-
     elif isinstance(value, str):
         raw = value.strip()
-
         if not raw:
             return None
-
-        # Иногда timestamp приходит строкой.
         if re.fullmatch(r"\d{10,13}", raw):
             try:
                 timestamp = float(raw)
-
                 if len(raw) == 13:
                     timestamp /= 1000
-
-                parsed = datetime.fromtimestamp(
-                    timestamp,
-                    tz=timezone.utc,
-                )
-
+                parsed = datetime.fromtimestamp(timestamp, tz=timezone.utc)
             except (OverflowError, OSError, ValueError):
                 return None
-
         else:
             try:
-                parsed = datetime.fromisoformat(
-                    raw.replace("Z", "+00:00")
-                )
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
             except ValueError:
                 return None
-
     else:
         return None
 
-    # Если дата пришла без временной зоны,
-    # считаем её московским временем Avito.
+    # Даты без timezone, полученные с Avito, трактуем как московские.
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=AVITO_TZ)
-
     return parsed.astimezone(timezone.utc)
 
 
 def _date(item: Any) -> datetime | None:
-    """Получает дату публикации из полей объявления."""
-
+    """Берёт published_at из AvitoParser; остальные поля — запасные."""
     value = _value(
         item,
         "published_at",
@@ -279,60 +206,33 @@ def _date(item: Any) -> datetime | None:
         "timestamp",
         "date",
     )
-
     return _parse_datetime(value)
 
 
-# ============================================================
-# УЧЁТ УЖЕ ОБРАБОТАННЫХ ОБЪЯВЛЕНИЙ
-# ============================================================
-
-
 def _remember(search_id: int, item_id: str) -> None:
-    """Запоминает ID объявления с ограничением размера истории."""
-
     if not item_id:
         return
-
     ids = _seen.setdefault(search_id, set())
     ids.add(item_id)
-
     while len(ids) > SEEN_LIMIT:
         ids.pop()
 
 
-# ============================================================
-# ОБРАБОТКА ОШИБОК
-# ============================================================
-
-
 def _exception_status(exc: BaseException) -> int | None:
-    """Пытается получить HTTP-статус из исключения."""
-
+    """Извлекает HTTP-статус из исключения и цепочки причин."""
     current: BaseException | None = exc
     visited: set[int] = set()
-
     while current is not None and id(current) not in visited:
         visited.add(id(current))
-
-        status = (
-            getattr(current, "status", None)
-            or getattr(current, "status_code", None)
-        )
-
+        status = getattr(current, "status", None) or getattr(current, "status_code", None)
         if status is not None:
             try:
                 return int(status)
             except (TypeError, ValueError):
                 pass
-
         current = current.__cause__ or current.__context__
 
-    match = re.search(
-        r"(?<!\d)(403|429|439)(?!\d)",
-        str(exc),
-    )
-
+    match = re.search(r"(?<!\d)(403|429|439)(?!\d)", str(exc))
     return int(match.group(1)) if match else None
 
 
@@ -341,13 +241,11 @@ def _is_restricted_status(status: int | None) -> bool:
 
 
 def _is_network_error(exc: BaseException) -> bool:
-    """Распознаёт сетевые ошибки для резервной попытки."""
-
+    """Только сетевые/прокси ошибки; HTTP-ограничения сюда не входят."""
     if _is_restricted_status(_exception_status(exc)):
         return False
 
     message = f"{type(exc).__name__}: {exc}".lower()
-
     markers = (
         "ns_error_proxy_gateway_timeout",
         "ns_error_net_timeout",
@@ -368,18 +266,13 @@ def _is_network_error(exc: BaseException) -> bool:
         "timed out",
         "timeout",
     )
-
     return any(marker in message for marker in markers)
 
 
 def _is_protection_page(html: str | None) -> bool:
-    """Проверяет, не вернулась ли вместо выдачи страница ограничения."""
-
     if not html:
         return False
-
     text = html.lower()
-
     markers = (
         "firewallcaptcha",
         "firewallpow",
@@ -388,7 +281,6 @@ def _is_protection_page(html: str | None) -> bool:
         "доступ ограничен",
         "подтвердите, что вы не робот",
     )
-
     return any(marker in text for marker in markers)
 
 
@@ -402,47 +294,30 @@ async def _active_searches() -> list[dict]:
 
 
 async def _get_proxy_pool() -> list[str | None]:
-    """Загружает прокси из PostgreSQL."""
-
+    """Получает пул строковых proxy URL из PostgreSQL."""
     try:
-        proxies = await porster.get_free_proxies(
-            limit=PROXY_POOL_LIMIT,
-        )
-
+        proxies = await porster.get_free_proxies(limit=PROXY_POOL_LIMIT)
     except Exception:
-        log.exception(
-            "monitor: не удалось получить прокси из БД"
-        )
+        log.exception("monitor: не удалось получить прокси из БД")
         return [None]
 
     if not proxies:
-        log.warning(
-            "monitor: в БД нет прокси; резервный запрос недоступен"
-        )
+        log.warning("monitor: в БД нет прокси; резервный прокси недоступен")
         return [None]
 
     result: list[str | None] = []
-
     for proxy in proxies:
         if proxy is None:
             continue
-
         proxy = str(proxy).strip()
-
         if proxy and proxy not in result:
             result.append(proxy)
 
     if not result:
-        log.warning(
-            "monitor: список прокси из БД пуст после проверки"
-        )
+        log.warning("monitor: список прокси из БД пуст после проверки")
         return [None]
 
-    log.info(
-        "monitor: из БД загружено прокси: %d",
-        len(result),
-    )
-
+    log.info("monitor: из БД загружено прокси: %d", len(result))
     return result
 
 
@@ -450,12 +325,10 @@ def _get_backup_proxy(
     proxies: list[str | None],
     primary_proxy: str | None,
 ) -> str | None:
-    """Находит другой прокси для одной резервной попытки."""
-
+    """Возвращает следующий отличающийся прокси для одной сетевой попытки."""
     for proxy in proxies:
         if proxy and proxy != primary_proxy:
             return proxy
-
     return None
 
 
@@ -465,83 +338,48 @@ def _get_backup_proxy(
 
 
 async def _load_cookies(parser: AvitoParser) -> int:
-    """Загружает cookies в Camoucat."""
-
     try:
         cookies = load_cookies()
-
         if not cookies:
-            log.warning(
-                "monitor: cookies.json пуст или cookies не найдены"
-            )
+            log.warning("monitor: cookies.json пуст или cookies не найдены")
             return 0
 
-        result = apply_cookies_to_parser(
-            parser,
-            cookies,
-        )
-
-        if hasattr(result, "__await__"):
+        result = apply_cookies_to_parser(parser, cookies)
+        if inspect.isawaitable(result):
             await result
 
-        log.info(
-            "monitor: в Camoucat загружено cookies: %d",
-            len(cookies),
-        )
-
+        log.info("monitor: в Camoucat загружено cookies: %d", len(cookies))
         return len(cookies)
-
     except Exception:
-        log.exception(
-            "monitor: ошибка загрузки cookies в Camoucat"
-        )
+        log.exception("monitor: ошибка загрузки cookies в Camoucat")
         return 0
 
 
-async def _create_parser(
-    proxy: str | None,
-) -> AvitoParser:
-    """Создаёт и запускает экземпляр AvitoParser."""
-
-    parser = AvitoParser(
-        proxy=proxy,
-        headless=HEADLESS,
-    )
-
+async def _create_parser(proxy: str | None) -> AvitoParser:
+    parser = AvitoParser(proxy=proxy, headless=HEADLESS)
     try:
         await parser.start()
         await _load_cookies(parser)
-
         return parser
-
     except Exception:
         try:
             await parser.close()
         except Exception:
             pass
-
         raise
 
 
-async def _close_parser(
-    parser: AvitoParser | None,
-) -> None:
-    """Безопасно закрывает браузер."""
-
+async def _close_parser(parser: AvitoParser | None) -> None:
     if parser is None:
         return
-
     try:
         await parser.close()
-
     except Exception:
-        log.exception(
-            "monitor: ошибка закрытия Camoucat"
-        )
+        log.exception("monitor: ошибка закрытия Camoucat")
 
 
 # ============================================================
-# ЗАГРУЗКА СТРАНИЦЫ
+# ЗАГРУЗКА И РАЗБОР СТРАНИЦЫ
 # ============================================================
 
 
@@ -550,108 +388,56 @@ async def _fetch_items(
     url: str,
     search_id: int,
 ) -> tuple[str, list[ParserItem] | None]:
-    """Загружает HTML и разбирает карточки объявлений."""
-
-    timeout = _jitter(
-        SCRAPE_TIMEOUT_MIN,
-        SCRAPE_TIMEOUT_MAX,
-    )
-
+    timeout = _jitter(SCRAPE_TIMEOUT_MIN, SCRAPE_TIMEOUT_MAX)
     log.info(
-        "monitor: поиск %s — загрузка страницы (timeout=%.1f сек)",
+        "monitor: поиск %s — Camoucat загружает страницу (timeout=%.1f сек)",
         search_id,
         timeout,
     )
 
-    # Сбрасываем статус предыдущей страницы.
+    # Статус предыдущей страницы не должен влиять на текущую.
     try:
         parser.last_status = None
     except Exception:
         pass
-
-    # --------------------------------------------------------
-    # Получение HTML
-    # --------------------------------------------------------
 
     try:
         html = await asyncio.wait_for(
             parser.get_page_html(url),
             timeout=timeout,
         )
-
     except asyncio.CancelledError:
         raise
-
     except asyncio.TimeoutError:
-        log.warning(
-            "monitor: поиск %s — таймаут получения HTML",
-            search_id,
-        )
-
+        log.warning("monitor: поиск %s — таймаут получения HTML", search_id)
         return FETCH_NETWORK_ERROR, None
-
     except Exception as exc:
         status = _exception_status(exc)
-
         if _is_restricted_status(status):
-            log.warning(
-                "monitor: поиск %s — HTTP %s",
-                search_id,
-                status,
-            )
-
+            log.warning("monitor: поиск %s — HTTP %s", search_id, status)
             return FETCH_RESTRICTED, None
-
         if _is_network_error(exc):
             log.warning(
                 "monitor: поиск %s — сетевая ошибка: %s",
                 search_id,
                 type(exc).__name__,
             )
-
             return FETCH_NETWORK_ERROR, None
-
-        log.exception(
-            "monitor: ошибка Camoucat при загрузке поиска %s",
-            search_id,
-        )
-
+        log.exception("monitor: ошибка Camoucat при загрузке поиска %s", search_id)
         return FETCH_ERROR, None
 
-    # --------------------------------------------------------
-    # Проверка HTTP-статуса
-    # --------------------------------------------------------
-
-    status = getattr(
-        parser,
-        "last_status",
-        None,
-    )
-
+    status = getattr(parser, "last_status", None)
     try:
         status = int(status) if status is not None else None
     except (TypeError, ValueError):
         status = None
 
     if _is_restricted_status(status):
-        log.warning(
-            "monitor: поиск %s — получен HTTP %s",
-            search_id,
-            status,
-        )
-
+        log.warning("monitor: поиск %s — получен HTTP %s", search_id, status)
         return FETCH_RESTRICTED, None
 
-    # --------------------------------------------------------
-    # Проверка HTML
-    # --------------------------------------------------------
-
     if not html:
-        log.warning(
-            "monitor: поиск %s — HTML не получен",
-            search_id,
-        )
-
+        log.warning("monitor: поиск %s — HTML не получен", search_id)
         return FETCH_NETWORK_ERROR, None
 
     if _is_protection_page(html):
@@ -659,43 +445,17 @@ async def _fetch_items(
             "monitor: поиск %s — обнаружена страница ограничения доступа",
             search_id,
         )
-
         return FETCH_RESTRICTED, None
-
-    # --------------------------------------------------------
-    # Разбор карточек
-    # --------------------------------------------------------
 
     try:
         raw_items = parser.parse_items(html) or []
-
-        items = [
-            _as_item(item)
-            for item in raw_items
-        ]
-
+        items = [_as_item(item) for item in raw_items]
     except Exception:
-        log.exception(
-            "monitor: ошибка разбора карточек поиска %s",
-            search_id,
-        )
-
-        # Ошибка парсинга не является сетевой ошибкой:
-        # резервный прокси здесь не запускаем.
+        log.exception("monitor: ошибка разбора карточек поиска %s", search_id)
         return FETCH_ERROR, None
 
-    log.info(
-        "monitor: поиск %s — карточек получено: %d",
-        search_id,
-        len(items),
-    )
-
+    log.info("monitor: поиск %s — карточек получено: %d", search_id, len(items))
     return FETCH_OK, items
-
-
-# ============================================================
-# ОСНОВНОЙ ЗАПРОС + ОДНА РЕЗЕРВНАЯ ПОПЫТКА
-# ============================================================
 
 
 async def _fetch_with_one_backup(
@@ -705,50 +465,33 @@ async def _fetch_with_one_backup(
     url: str,
     search_id: int,
 ) -> tuple[str, list[ParserItem] | None]:
-    """Основной запрос и максимум один резервный запрос."""
+    """Основная загрузка и максимум один failover при сетевой ошибке."""
+    result, items = await _fetch_items(parser, url, search_id)
 
-    result, items = await _fetch_items(
-        parser,
-        url,
-        search_id,
-    )
-
-    # Ограничение доступа или внутренняя ошибка:
-    # не переключаем IP для продолжения запросов.
+    # 403/429/439 не являются сетевым сбоем и не запускают смену IP.
     if result != FETCH_NETWORK_ERROR:
         return result, items
 
-    if PROXY_FALLBACK_ATTEMPTS <= 0:
+    if PROXY_FALLBACK_ATTEMPTS != 1:
         return FETCH_NETWORK_ERROR, None
 
-    backup_proxy = _get_backup_proxy(
-        proxies,
-        primary_proxy,
-    )
-
+    backup_proxy = _get_backup_proxy(proxies, primary_proxy)
     if backup_proxy is None:
         log.warning(
-            "monitor: поиск %s — резервный прокси не найден",
+            "monitor: поиск %s — другой прокси для резервной попытки не найден",
             search_id,
         )
-
         return FETCH_NETWORK_ERROR, None
 
     _stats["proxy_fallback_attempts"] += 1
-
     log.warning(
-        "monitor: поиск %s — выполняю одну резервную попытку "
-        "через другой прокси из БД",
+        "monitor: поиск %s — одна резервная загрузка через следующий прокси из БД",
         search_id,
     )
 
     backup_parser: AvitoParser | None = None
-
     try:
-        backup_parser = await _create_parser(
-            backup_proxy,
-        )
-
+        backup_parser = await _create_parser(backup_proxy)
         backup_result, backup_items = await _fetch_items(
             backup_parser,
             url,
@@ -757,38 +500,21 @@ async def _fetch_with_one_backup(
 
         if backup_result == FETCH_OK:
             _stats["proxy_fallback_success"] += 1
-
-            log.info(
-                "monitor: поиск %s — резервная загрузка успешна",
-                search_id,
-            )
-
-        elif backup_result == FETCH_RESTRICTED:
-            log.warning(
-                "monitor: поиск %s — резервная загрузка получила "
-                "страницу ограничения доступа",
-                search_id,
-            )
+            log.info("monitor: поиск %s — резервная загрузка успешна", search_id)
 
         return backup_result, backup_items
 
     except asyncio.CancelledError:
         raise
-
     except Exception:
-        log.exception(
-            "monitor: поиск %s — резервная попытка не удалась",
-            search_id,
-        )
-
+        log.exception("monitor: поиск %s — резервная загрузка не удалась", search_id)
         return FETCH_NETWORK_ERROR, None
-
     finally:
         await _close_parser(backup_parser)
 
 
 # ============================================================
-# ПРОВЕРКА НОВЫХ ОБЪЯВЛЕНИЙ И ВОЗРАСТА
+# НОВИЗНА, published_at И ЛИМИТ 1200 СЕКУНД
 # ============================================================
 
 
@@ -797,104 +523,46 @@ async def _process_items(
     row: dict,
     items: list[ParserItem],
 ) -> bool:
-    """Проверяет возраст, новизну и отправляет объявления."""
-
     search_id = int(row["search_id"])
     tg_id = int(row["tg_id"])
-
     now = datetime.now(timezone.utc)
-
-    # На первом запуске checkpoint отсутствует.
-    # В этом случае всё равно проверяем published_at и возраст.
     checkpoint = _last_check.get(search_id)
 
-    seen_ids = _seen.setdefault(
-        search_id,
-        set(),
-    )
-
+    seen_ids = _seen.setdefault(search_id, set())
     all_ok = True
-
     sent_count = 0
     skipped_old = 0
     skipped_no_date = 0
 
     for item in items:
         item_id = _id(item)
-
-        if not item_id:
+        if not item_id or item_id in seen_ids:
             continue
-
-        if item_id in seen_ids:
-            continue
-
-        # ----------------------------------------------------
-        # Получаем дату публикации
-        # ----------------------------------------------------
 
         published_at = _date(item)
-
         if published_at is None:
-            # Без достоверной даты нельзя подтвердить возраст.
-            # Такое объявление не отправляем.
-            _remember(
-                search_id,
-                item_id,
-            )
-
+            # Не отправляем объявления, если возраст нельзя подтвердить.
+            _remember(search_id, item_id)
             skipped_no_date += 1
             continue
 
-        # ----------------------------------------------------
-        # Проверяем возраст объявления
-        # ----------------------------------------------------
-
-        age_sec = (
-            now - published_at
-        ).total_seconds()
-
-        # Будущая дата или дата старше 20 минут.
+        age_sec = (now - published_at).total_seconds()
         if age_sec < 0 or age_sec > MIN_AGE_SEC:
-            _remember(
-                search_id,
-                item_id,
-            )
-
+            _remember(search_id, item_id)
             skipped_old += 1
             continue
 
-        # ----------------------------------------------------
-        # Проверяем, появилось ли объявление после checkpoint
-        # ----------------------------------------------------
-
-        # На первом запуске checkpoint отсутствует.
-        # Тогда объявления проходят только проверку 20 минут.
-        if (
-            checkpoint is not None
-            and published_at <= checkpoint
-        ):
-            _remember(
-                search_id,
-                item_id,
-            )
-
+        # На первом запуске checkpoint отсутствует: применяется тот же
+        # жёсткий предел 1200 секунд. На следующих — проверяется новизна.
+        if checkpoint is not None and published_at <= checkpoint:
+            _remember(search_id, item_id)
             skipped_old += 1
             continue
-
-        # ----------------------------------------------------
-        # Отправка в Telegram
-        # ----------------------------------------------------
 
         try:
-            sent = await send_new_item(
-                bot,
-                tg_id,
-                item,
-            )
-
+            sent = await send_new_item(bot, tg_id, item)
         except Exception:
             sent = False
-
             log.exception(
                 "monitor: ошибка Telegram при отправке объявления %s",
                 item_id,
@@ -902,92 +570,50 @@ async def _process_items(
 
         if not sent:
             all_ok = False
-
             log.error(
-                "monitor: объявление %s не отправлено; "
-                "оставляю для следующей попытки",
+                "monitor: объявление %s не отправлено; оставляю для повтора",
                 item_id,
             )
-
             continue
 
-        # ----------------------------------------------------
-        # Запись уведомления в PostgreSQL
-        # ----------------------------------------------------
-
+        # Записываем уведомление после успешной отправки.
         try:
             await porster.create_notification(
                 search_id=search_id,
                 avito_id=item_id,
-                title=str(
-                    _value(
-                        item,
-                        "title",
-                        default="",
-                    ) or ""
-                ),
-                price=str(
-                    _value(
-                        item,
-                        "price_string",
-                        "price",
-                        default="",
-                    ) or ""
-                ),
-                url=str(
-                    _value(
-                        item,
-                        "url",
-                        default="",
-                    ) or ""
-                ),
+                title=str(_value(item, "title", default="") or ""),
+                price=str(_value(item, "price_string", "price", default="") or ""),
+                url=str(_value(item, "url", default="") or ""),
             )
-
         except Exception:
             all_ok = False
-
             log.exception(
-                "monitor: объявление %s отправлено, "
-                "но не удалось сохранить уведомление в БД",
+                "monitor: объявление %s отправлено, но не сохранено в БД",
                 item_id,
             )
 
-        # Отправка уже произошла.
-        # Запоминаем ID, чтобы не отправить объявление повторно.
-        _remember(
-            search_id,
-            item_id,
-        )
-
+        # Telegram уже отправил объявление — не дублируем его при следующем цикле.
+        _remember(search_id, item_id)
         sent_count += 1
 
-    # Обновляем checkpoint, если обработка завершилась без ошибок.
     if all_ok:
         _last_check[search_id] = now
 
-    # --------------------------------------------------------
-    # Статистика текущего поиска
-    # --------------------------------------------------------
-
     if sent_count:
         log.info(
-            "monitor: поиск %s — отправлено новых объявлений: %d",
+            "monitor: поиск %s — отправлено свежих объявлений: %d",
             search_id,
             sent_count,
         )
-
     if skipped_old:
         log.info(
-            "monitor: поиск %s — пропущено старых "
-            "или не новых объявлений: %d",
+            "monitor: поиск %s — пропущено старых/не новых объявлений: %d",
             search_id,
             skipped_old,
         )
-
     if skipped_no_date:
         log.warning(
-            "monitor: поиск %s — пропущено объявлений "
-            "без даты публикации: %d",
+            "monitor: поиск %s — пропущено без published_at: %d",
             search_id,
             skipped_no_date,
         )
@@ -1007,20 +633,11 @@ async def _process_search(
     proxies: list[str | None],
     row: dict,
 ) -> str:
-    """Выполняет загрузку и обработку одного поиска."""
-
     search_id = int(row["search_id"])
-
-    url = str(
-        row.get("url") or ""
-    ).strip()
+    url = str(row.get("url") or "").strip()
 
     if not url:
-        log.warning(
-            "monitor: у поиска %s пустая ссылка",
-            search_id,
-        )
-
+        log.warning("monitor: у поиска %s пустая ссылка", search_id)
         return FETCH_OK
 
     result, items = await _fetch_with_one_backup(
@@ -1034,20 +651,13 @@ async def _process_search(
     if result == FETCH_RESTRICTED:
         _stats["rate_limit_events"] += 1
         _stats["avito_errors"] += 1
-
         return FETCH_RESTRICTED
 
     if result != FETCH_OK or items is None:
         _stats["avito_errors"] += 1
-
         return result
 
-    await _process_items(
-        bot,
-        row,
-        items,
-    )
-
+    await _process_items(bot, row, items)
     return FETCH_OK
 
 
@@ -1057,17 +667,11 @@ async def _process_search(
 
 
 async def monitor_loop(bot: Bot) -> None:
-    """Основной бесконечный цикл мониторинга Avito."""
-
     log.info(
-        "monitor: запущен на Camoucat | "
-        "поиски=%d-%d сек | "
-        "циклы=%d-%d сек | "
-        "timeout=%d-%d сек | "
-        "прокси из БД=%d | "
-        "резервных попыток=%d | "
-        "возраст объявления не более %d сек | "
-        "CAPTCHA solver выключен",
+        "monitor: запущен на Camoucat | пауза между поисками=%d-%d сек | "
+        "между циклами=%d-%d сек | scrape timeout=%d-%d сек | "
+        "пул прокси=%d | резервных попыток при сетевом сбое=%d | "
+        "возраст объявления не более %d сек | CAPTCHA solver выключен",
         SEARCH_PAUSE_MIN,
         SEARCH_PAUSE_MAX,
         CHECK_INTERVAL_MIN,
@@ -1081,85 +685,39 @@ async def monitor_loop(bot: Bot) -> None:
 
     while True:
         cycle_restricted = False
-
         parser: AvitoParser | None = None
 
         try:
-            # ------------------------------------------------
-            # Warmup
-            # ------------------------------------------------
-
-            warmup = _jitter(
-                WARMUP_MIN,
-                WARMUP_MAX,
-            )
-
-            log.info(
-                "monitor: warmup %.1f сек",
-                warmup,
-            )
-
+            warmup = _jitter(WARMUP_MIN, WARMUP_MAX)
+            log.info("monitor: warmup %.1f сек", warmup)
             await asyncio.sleep(warmup)
 
-            # ------------------------------------------------
-            # Загружаем активные поиски
-            # ------------------------------------------------
-
             searches = await _active_searches()
-
             if not searches:
-                log.debug(
-                    "monitor: активных поисков нет"
-                )
-
+                log.debug("monitor: активных поисков нет")
             else:
                 random.shuffle(searches)
-
                 log.info(
                     "monitor: активных поисков: %d; порядок: %s",
                     len(searches),
-                    [
-                        row.get("search_id")
-                        for row in searches
-                    ],
+                    [row.get("search_id") for row in searches],
                 )
-
-                # --------------------------------------------
-                # Загружаем прокси из PostgreSQL
-                # --------------------------------------------
 
                 proxies = await _get_proxy_pool()
+                if _sticky_proxy and _sticky_proxy in proxies:
+                    primary_proxy = _sticky_proxy
+                else:
+                    primary_proxy = proxies[0] if proxies else None
+                    _sticky_proxy = None
 
-                primary_proxy = (
-                    proxies[0]
-                    if proxies
-                    else None
-                )
-
-                # --------------------------------------------
-                # Запускаем основной Camoucat
-                # --------------------------------------------
-
-                parser = await _create_parser(
-                    primary_proxy,
-                )
-
+                parser = await _create_parser(primary_proxy)
                 log.info(
                     "monitor: Camoucat запущен; основной прокси: %s",
-                    (
-                        "без прокси"
-                        if primary_proxy is None
-                        else "из пула БД"
-                    ),
+                    "без прокси" if primary_proxy is None else "из пула БД",
                 )
-
-                # --------------------------------------------
-                # Обрабатываем поиски
-                # --------------------------------------------
 
                 for index, row in enumerate(searches):
                     search_id = row.get("search_id")
-
                     try:
                         result = await asyncio.wait_for(
                             _process_search(
@@ -1171,102 +729,76 @@ async def monitor_loop(bot: Bot) -> None:
                             ),
                             timeout=PROCESS_TIMEOUT,
                         )
-
                     except asyncio.CancelledError:
                         raise
-
                     except asyncio.TimeoutError:
                         _stats["avito_errors"] += 1
-
                         log.warning(
-                            "monitor: общий таймаут поиска %s "
-                            "(более %d сек)",
+                            "monitor: общий таймаут поиска %s (>%d сек)",
                             search_id,
                             PROCESS_TIMEOUT,
                         )
-
                         result = FETCH_NETWORK_ERROR
-
                     except Exception:
                         _stats["avito_errors"] += 1
-
                         log.exception(
                             "monitor: необработанная ошибка поиска %s",
                             search_id,
                         )
-
                         result = FETCH_ERROR
 
-                    # ----------------------------------------
-                    # HTTP 403/429/439
-                    # ----------------------------------------
-
                     if result == FETCH_RESTRICTED:
+                        _restricted_count += 1
+                        if _restricted_count >= 2 and len(proxies) > 1:
+                            others = [p for p in proxies if p and p != primary_proxy]
+                            if others:
+                                _sticky_proxy = random.choice(others)
+                                _restricted_count = 0
+                                log.warning(
+                                    "monitor: 2 ограничения подряд — меняю прокси "
+                                    "на другой из БД",
+                                )
+                        # При 403/429/439 прекращаем текущий цикл запросов.
                         cycle_restricted = True
-
                         log.warning(
-                            "monitor: HTTP 403/429/439 — "
-                            "прекращаю запросы в текущем цикле",
+                            "monitor: HTTP 403/429/439 — прекращаю запросы в этом цикле",
                         )
-
                         break
-
-                    # ----------------------------------------
-                    # Пауза между поисками
-                    # ----------------------------------------
 
                     if index < len(searches) - 1:
                         pause = _jitter(
                             SEARCH_PAUSE_MIN,
                             SEARCH_PAUSE_MAX,
                         )
-
                         log.info(
-                            "monitor: пауза %.1f сек "
-                            "перед следующим поиском",
+                            "monitor: пауза %.1f сек перед следующим поиском",
                             pause,
                         )
-
                         await asyncio.sleep(pause)
 
         except asyncio.CancelledError:
-            log.info(
-                "monitor: получена команда остановки"
-            )
-
+            log.info("monitor: получена команда остановки")
             raise
-
         except Exception:
             _stats["avito_errors"] += 1
-
-            log.exception(
-                "monitor: ошибка основного цикла"
-            )
-
+            log.exception("monitor: ошибка цикла")
         finally:
             await _close_parser(parser)
-
-        # ----------------------------------------------------
-        # Пауза до следующего цикла
-        # ----------------------------------------------------
 
         if cycle_restricted:
             sleep_between = _jitter(
                 RATE_LIMIT_PAUSE_MIN,
                 RATE_LIMIT_PAUSE_MAX,
             )
-
             log.warning(
                 "monitor: пауза после HTTP-ограничения %.0f сек",
                 sleep_between,
             )
-
         else:
             sleep_between = _jitter(
                 CHECK_INTERVAL_MIN,
                 CHECK_INTERVAL_MAX,
             )
-
             log.info(
                 "monitor: пауза %.0f сек до следующего цикла",
                 sleep_between,
@@ -1283,12 +815,6 @@ async def monitor_loop(bot: Bot) -> None:
 def print_report() -> None:
     log.info("=" * 50)
     log.info("MONITOR REPORT")
-
     for key, value in _stats.items():
-        log.info(
-            "%s: %s",
-            key,
-            value,
-        )
-
-    log.info("=" * 50)s
+        log.info("%s: %s", key, value)
+    log.info("=" * 50)
