@@ -1,23 +1,31 @@
+
 FROM python:3.12-slim
 
 WORKDIR /app
 
 ENV PIP_DEFAULT_TIMEOUT=120 PIP_RETRIES=10
 
-# ===== ФИКС: xvfb + xauth (для xvfb-run) + libatomic1 (для node) + git/ca-certificates для Avito-Parser =====
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    xvfb \
-    xauth \
     libatomic1 \
     git \
     ca-certificates \
+    wget curl gnupg fonts-liberation \
+    libasound2 libatk-bridge2.0-0 libatk1.0-0 libc6 libcairo2 libcups2 \
+    libdbus-1-3 libexpat1 libfontconfig1 libgbm1 libgcc1 libglib2.0-0 \
+    libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 libpangocairo-1.0-0 \
+    libstdc++6 libx11-6 libx11-xcb1 libxcb1 libxcomposite1 libxcursor1 \
+    libxdamage1 libxext6 libxfixes3 libxi6 libxrandr2 libxrender1 \
+    libxss1 libxtst6 lsb-release xdg-utils unzip \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt requirements.txt
+
 RUN sed -i 's/^\xEF\xBB\xBF//' requirements.txt 2>/dev/null || true && \
     sed -i 's/^\xFF\xFE//' requirements.txt 2>/dev/null || true && \
     sed -i 's/^\xFE\xFF//' requirements.txt 2>/dev/null || true && \
-    tr -d '\r\0' < requirements.txt > requirements.txt.tmp && mv requirements.txt.tmp requirements.txt 2>/dev/null || true
+    tr -d '\r\0' < requirements.txt > requirements.txt.tmp && \
+    mv requirements.txt.tmp requirements.txt
+
 RUN cat requirements.txt && echo '--- Requirements.txt содержимое выше ---'
 
 RUN set -e && \
@@ -62,9 +70,8 @@ RUN set -e && \
     fi && \
     echo 'Установка завершена'
 
-RUN python -c 'from aiogram.client.default import DefaultBotProperties; print("✅ aiogram 3.x")' 2>/dev/null || true
+RUN python -c 'from aiogram.client.default import DefaultBotProperties; print("aiogram 3.x")' 2>/dev/null || true
 
-# ===== Интеграция внешнего репозитория Avito-Parser =====
 RUN pip install --no-cache-dir uv && \
     git clone https://github.com/mickberrad659-sketch/Avito-Parser.git /opt/Avito-Parser && \
     cd /opt/Avito-Parser && \
@@ -75,31 +82,17 @@ RUN pip install --no-cache-dir uv && \
     else \
         echo "WARNING: Avito-Parser: не найден pyproject.toml или requirements.txt"; \
     fi
+
 ENV PYTHONPATH="/opt/Avito-Parser:${PYTHONPATH}"
 
-# ===== Chromium для Playwright =====
-RUN playwright install chromium
-
 RUN pip cache purge || true
-
-# ===== 2-й apt-get: Chromium-deps =====
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    wget curl gnupg ca-certificates fonts-liberation \
-    libasound2 libatk-bridge2.0-0 libatk1.0-0 libc6 libcairo2 libcups2 \
-    libdbus-1-3 libexpat1 libfontconfig1 libgbm1 libgcc1 libglib2.0-0 \
-    libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 libpangocairo-1.0-0 \
-    libstdc++6 libx11-6 libx11-xcb1 libxcb1 libxcomposite1 libxcursor1 \
-    libxdamage1 libxext6 libxfixes3 libxi6 libxrandr2 libxrender1 \
-    libxss1 libxtst6 lsb-release xdg-utils unzip \
-    && rm -rf /var/lib/apt/lists/*
-
-ENV DISPLAY=:99
 
 RUN python -c 'import dotenv' 2>/dev/null || pip install --no-cache-dir "python-dotenv>=1.0.0"
 
 COPY . .
 
 ENV DATA_DIR=/app/data
+
 RUN mkdir -p /app/data && chmod 777 /app/data
 
-CMD ["sh", "-c", "xvfb-run -a python -u run.py 2>&1"]
+CMD ["python", "-u", "run.py"]
