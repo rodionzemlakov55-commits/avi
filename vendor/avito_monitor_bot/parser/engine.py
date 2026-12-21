@@ -1,8 +1,9 @@
-
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import random
 import re
 import unicodedata
 
@@ -528,6 +529,28 @@ class AvitoParser:
         if "только что" in text:
             return now
 
+        # Голое время HH:MM — Avito так пишет дату сегодняшних
+        # объявлений в data-marker="item-date". Считаем, что это
+        # сегодня, если не нашлось более специфичного контекста.
+        time_only = re.fullmatch(
+            r"\s*(\d{1,2}):(\d{2})\s*",
+            text,
+        )
+
+        if time_only:
+            hour, minute = map(int, time_only.groups())
+
+            try:
+                return now.replace(
+                    hour=hour,
+                    minute=minute,
+                    second=0,
+                    microsecond=0,
+                )
+            except ValueError:
+                return None
+
+        # Относительные форматы.
         relative_patterns = (
             (
                 r"(\d+)\s*(?:минуту|минуты|минут|мин\.)\s*назад",
@@ -540,6 +563,14 @@ class AvitoParser:
             (
                 r"(\d+)\s*(?:день|дня|дней)\s*назад",
                 "days",
+            ),
+            (
+                r"(\d+)\s*(?:неделю|недели|недель)\s*назад",
+                "weeks",
+            ),
+            (
+                r"(\d+)\s*(?:месяц|месяца|месяцев)\s*назад",
+                "months",
             ),
         )
 
@@ -558,8 +589,54 @@ class AvitoParser:
                 if unit == "days":
                     return now - timedelta(days=amount)
 
+                if unit == "weeks":
+                    return now - timedelta(weeks=amount)
+
+                if unit == "months":
+                    return now - timedelta(days=amount * 30)
+
         if re.search(r"\bчас назад\b", text):
             return now - timedelta(hours=1)
+
+        # "N день" / "N дня" / "N дней" без слова "назад".
+        bare_days = re.fullmatch(
+            r"\s*(\d+)\s*(?:день|дня|дней)\s*",
+            text,
+        )
+
+        if bare_days:
+            return now - timedelta(days=int(bare_days.group(1)))
+
+        # Дни недели — Avito пишет "В понедельник", "Во вторник"
+        # для объявлений на этой неделе.
+        weekdays = {
+            "понедельник": 0,
+            "вторник": 1,
+            "среда": 2,
+            "среду": 2,
+            "четверг": 3,
+            "пятница": 4,
+            "пятницу": 4,
+            "суббота": 5,
+            "субботу": 5,
+            "воскресенье": 6,
+        }
+
+        for name, weekday in weekdays.items():
+            if re.search(rf"\b{name}\b", text):
+                days_back = (now.weekday() - weekday) % 7
+
+                if days_back == 0:
+                    days_back = 7
+
+                return (
+                    now - timedelta(days=days_back)
+                ).replace(
+                    hour=0,
+                    minute=0,
+                    second=0,
+                    microsecond=0,
+                )
 
         # Даты вида 20.12.2026 или 20.12.
         numeric_date = re.search(
@@ -822,6 +899,8 @@ class AvitoParser:
 
         # ----------------------------------------------------
         # Способ 4. HTML-атрибуты, связанные с датой.
+        # Точечные селекторы вместо find_all(True) — быстрее
+        # и без ложных срабатываний на плеерах/видео.
         # ----------------------------------------------------
 
         date_attribute_names = (
@@ -832,7 +911,10 @@ class AvitoParser:
             "datetime",
         )
 
-        for tag in card.find_all(True):
+        for tag in card.select(
+            "[data-date], [data-time], [data-timestamp], "
+            "[data-published-at], [datetime]"
+        ):
             for attribute in date_attribute_names:
                 value = tag.get(attribute)
 
@@ -847,25 +929,20 @@ class AvitoParser:
                     return result
 
         # ----------------------------------------------------
-        # Способ 5. Элементы, в классах которых есть date/time.
+        # Способ 5. Элементы, в классах которых есть date/time/publish.
+        # Используем CSS-селектор по подстроке класса вместо
+        # полного обхода дерева.
         # ----------------------------------------------------
 
-        for tag in card.find_all(True):
-            classes = tag.get("class", [])
+        for tag in card.select(
+            '[class*="date" i], '
+            '[class*="time" i], '
+            '[class*="publish" i]'
+        ):
+            result = cls._extract_date_from_tag(tag)
 
-            if isinstance(classes, str):
-                classes = [classes]
-
-            class_text = " ".join(classes).lower()
-
-            if any(
-                word in class_text
-                for word in ("date", "time", "publish")
-            ):
-                result = cls._extract_date_from_tag(tag)
-
-                if result:
-                    return result
+            if result:
+                return result
 
         # ----------------------------------------------------
         # Способ 6. Последняя попытка — текст карточки.
@@ -883,12 +960,18 @@ class AvitoParser:
             r"\d+\s*(?:минуту|минуты|минут|мин\.)\s*назад",
             r"\d+\s*(?:час|часа|часов)\s*назад",
             r"\d+\s*(?:день|дня|дней)\s*назад",
+            r"\d+\s*(?:неделю|недели|недель)\s*назад",
+            r"\d+\s*(?:месяц|месяца|месяцев)\s*назад",
             r"\d{1,2}\.\d{1,2}(?:\.\d{2,4})?",
             (
                 r"\d{1,2}\s+"
                 r"(?:января|февраля|марта|апреля|мая|июня|"
                 r"июля|августа|сентября|октября|ноября|декабря)"
                 r"(?:\s+\d{4})?"
+            ),
+            (
+                r"\b(?:понедельник|вторник|среду?|четверг|"
+                r"пятницу?|субботу?|воскресенье)\b"
             ),
         )
 
@@ -1018,10 +1101,24 @@ class AvitoParser:
             )
 
             if published_at is None:
-                log.warning(
-                    "AvitoParser: дата публикации не найдена | ID: %s | %s",
+                # Debug-лог: покажет, есть ли тег даты в карточке
+                # и что в нём. По одному прогону станет понятно,
+                # это проблема формата или отсутствия элемента.
+                date_tag = card.select_one(
+                    '[data-marker="item-date"]'
+                )
+
+                log.debug(
+                    "AvitoParser: дата не найдена | ID: %s | %s | "
+                    "tag_exists=%s | text=%r",
                     item_id,
                     title,
+                    bool(date_tag),
+                    (
+                        date_tag.get_text(" ", strip=True)
+                        if date_tag
+                        else None
+                    ),
                 )
 
             items.append({
@@ -1039,3 +1136,109 @@ class AvitoParser:
         )
 
         return items
+
+    # ========================================================
+    # OPTIONAL FALLBACK: DOBOR ДАТЫ СО СТРАНИЦЫ ОБЪЯВЛЕНИЯ
+    # ========================================================
+
+    async def _fetch_published_at_from_item(
+        self,
+        url: str | None,
+    ) -> datetime | None:
+        """
+        Загружает страницу объявления и пытается извлечь
+        published_at из метаданных.
+        """
+
+        if not url or not self.context:
+            return None
+
+        page = await self.context.new_page()
+
+        try:
+            await page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            html = await page.content()
+
+        except Exception:
+            log.exception(
+                "AvitoParser: ошибка загрузки страницы объявления %s",
+                url,
+            )
+            return None
+
+        finally:
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+        soup = BeautifulSoup(html, "html.parser")
+
+        for selector in (
+            '[data-marker="item-view/item-date"]',
+            'meta[itemprop="datePublished"]',
+            'time[datetime]',
+        ):
+            tag = soup.select_one(selector)
+
+            if not tag:
+                continue
+
+            value = (
+                tag.get("content")
+                or tag.get("datetime")
+                or tag.get_text(" ", strip=True)
+            )
+
+            if not value:
+                continue
+
+            parsed = (
+                self._parse_datetime_value(value)
+                or self._parse_russian_date(value)
+            )
+
+            if parsed:
+                return parsed
+
+        return None
+
+    async def enrich_missing_dates(
+        self,
+        items: list[dict],
+        delay: tuple[float, float] = (1.5, 3.0),
+    ) -> None:
+        """
+        Опционально: добирает published_at со страницы объявления
+        для карточек, где дата не найдена в поисковой выдаче.
+
+        Меняет items in-place. Вызывать явно после parse_items,
+        если даты критичны. Между запросами — случайная задержка,
+        чтобы не получить 429 от Avito.
+        """
+
+        for item in items:
+            if item.get("published_at"):
+                continue
+
+            if not item.get("url"):
+                continue
+
+            published_at = (
+                await self._fetch_published_at_from_item(
+                    item["url"]
+                )
+            )
+
+            if published_at:
+                item["published_at"] = (
+                    published_at.isoformat()
+                )
+
+            await asyncio.sleep(
+                random.uniform(*delay)
+            )
