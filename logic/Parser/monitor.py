@@ -657,9 +657,11 @@ async def _process_search(
         _stats["avito_errors"] += 1
         return result
 
+    # ← вставка: добираем даты для карточек без published_at
+    await parser.enrich_missing_dates(items)
+
     await _process_items(bot, row, items)
     return FETCH_OK
-
 
 # ============================================================
 # ОСНОВНОЙ ЦИКЛ МОНИТОРИНГА
