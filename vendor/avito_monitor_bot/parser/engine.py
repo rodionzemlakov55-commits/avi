@@ -1141,34 +1141,73 @@ class AvitoParser:
     # OPTIONAL FALLBACK: DOBOR ДАТЫ СО СТРАНИЦЫ ОБЪЯВЛЕНИЯ
     # ========================================================
 
-    async def _fetch_published_at_from_item(
-        self,
-        url: str | None,
-    ) -> datetime | None:
-        """
-        Загружает страницу объявления и пытается извлечь
-        published_at из метаданных.
-        """
+async def _fetch_published_at_from_item(
+    self,
+    url: str | None,
+    timeout_ms: int = 60000,
+    retries: int = 1,
+) -> datetime | None:
+    """
+    Загружает страницу объявления и пытается извлечь
+    published_at из метаданных.
 
-        if not url or not self.context:
-            return None
+    Использует ту же блокировку тяжёлых ресурсов, что и
+    get_page_html; увеличенный таймаут; одну повторную попытку.
+    """
 
+    if not url or not self.context:
+        return None
+
+    last_error: Exception | None = None
+
+    for attempt in range(retries + 1):
         page = await self.context.new_page()
 
         try:
+            async def block_heavy_resources(route):
+                resource_type = route.request.resource_type
+
+                if resource_type in ("image", "media", "font"):
+                    await route.abort()
+                    return
+
+                request_url = route.request.url.lower()
+
+                heavy_domains = (
+                    "mc.yandex.ru",
+                    "google-analytics.com",
+                    "yandex.ru/clck",
+                    "top-fwz1.mail.ru",
+                )
+
+                if any(
+                    domain in request_url
+                    for domain in heavy_domains
+                ):
+                    await route.abort()
+                    return
+
+                await route.continue_()
+
+            await page.route("**/*", block_heavy_resources)
+
             await page.goto(
                 url,
                 wait_until="domcontentloaded",
-                timeout=30000,
+                timeout=timeout_ms,
             )
             html = await page.content()
 
-        except Exception:
-            log.exception(
-                "AvitoParser: ошибка загрузки страницы объявления %s",
+        except Exception as exc:
+            last_error = exc
+            log.warning(
+                "AvitoParser: добор даты — попытка %d/%d не удалась | %s | %s",
+                attempt + 1,
+                retries + 1,
+                type(exc).__name__,
                 url,
             )
-            return None
+            html = None
 
         finally:
             try:
@@ -1176,37 +1215,52 @@ class AvitoParser:
             except Exception:
                 pass
 
-        soup = BeautifulSoup(html, "html.parser")
+        if html:
+            soup = BeautifulSoup(html, "html.parser")
 
-        for selector in (
-            '[data-marker="item-view/item-date"]',
-            'meta[itemprop="datePublished"]',
-            'time[datetime]',
-        ):
-            tag = soup.select_one(selector)
+            for selector in (
+                '[data-marker="item-view/item-date"]',
+                'meta[itemprop="datePublished"]',
+                'meta[property="article:published_time"]',
+                'time[datetime]',
+            ):
+                tag = soup.select_one(selector)
 
-            if not tag:
-                continue
+                if not tag:
+                    continue
 
-            value = (
-                tag.get("content")
-                or tag.get("datetime")
-                or tag.get_text(" ", strip=True)
-            )
+                value = (
+                    tag.get("content")
+                    or tag.get("datetime")
+                    or tag.get_text(" ", strip=True)
+                )
 
-            if not value:
-                continue
+                if not value:
+                    continue
 
-            parsed = (
-                self._parse_datetime_value(value)
-                or self._parse_russian_date(value)
-            )
+                parsed = (
+                    self._parse_datetime_value(value)
+                    or self._parse_russian_date(value)
+                )
 
-            if parsed:
-                return parsed
+                if parsed:
+                    return parsed
 
-        return None
+            # Страница загрузилась, но даты нет — повторять бессмысленно.
+            return None
 
+        if attempt < retries:
+            await asyncio.sleep(2.0 + attempt * 1.5)
+
+    if last_error is not None:
+        log.error(
+            "AvitoParser: добор даты не удался после %d попыток | %s | %s",
+            retries + 1,
+            type(last_error).__name__,
+            url,
+        )
+
+    return None
     async def enrich_missing_dates(
         self,
         items: list[dict],
