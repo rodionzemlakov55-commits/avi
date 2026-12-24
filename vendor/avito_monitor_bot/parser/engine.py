@@ -238,6 +238,33 @@ class AvitoParser:
         return len(prepared)
 
     # ========================================================
+    # RESOURCE BLOCKER (shared)
+    # ========================================================
+
+    @staticmethod
+    async def _block_heavy_resources(route):
+        resource_type = route.request.resource_type
+
+        if resource_type in ("image", "media", "font"):
+            await route.abort()
+            return
+
+        request_url = route.request.url.lower()
+
+        heavy_domains = (
+            "mc.yandex.ru",
+            "google-analytics.com",
+            "yandex.ru/clck",
+            "top-fwz1.mail.ru",
+        )
+
+        if any(d in request_url for d in heavy_domains):
+            await route.abort()
+            return
+
+        await route.continue_()
+
+    # ========================================================
     # GET PAGE HTML
     # ========================================================
 
@@ -253,35 +280,9 @@ class AvitoParser:
         page = await self.context.new_page()
 
         try:
-
-            async def block_heavy_resources(route):
-                resource_type = route.request.resource_type
-
-                if resource_type in ("image", "media"):
-                    await route.abort()
-                    return
-
-                request_url = route.request.url.lower()
-
-                heavy_domains = (
-                    "mc.yandex.ru",
-                    "google-analytics.com",
-                    "yandex.ru/clck",
-                    "top-fwz1.mail.ru",
-                )
-
-                if any(
-                    domain in request_url
-                    for domain in heavy_domains
-                ):
-                    await route.abort()
-                    return
-
-                await route.continue_()
-
             await page.route(
                 "**/*",
-                block_heavy_resources,
+                self._block_heavy_resources,
             )
 
             clean_url = clear_avito_url(url)
@@ -525,13 +526,12 @@ class AvitoParser:
                 microsecond=0,
             )
 
-        # Несколько минут назад.
+        # Только что.
         if "только что" in text:
             return now
 
         # Голое время HH:MM — Avito так пишет дату сегодняшних
-        # объявлений в data-marker="item-date". Считаем, что это
-        # сегодня, если не нашлось более специфичного контекста.
+        # объявлений в data-marker="item-date".
         time_only = re.fullmatch(
             r"\s*(\d{1,2}):(\d{2})\s*",
             text,
@@ -541,7 +541,7 @@ class AvitoParser:
             hour, minute = map(int, time_only.groups())
 
             try:
-                return now.replace(
+                result = now.replace(
                     hour=hour,
                     minute=minute,
                     second=0,
@@ -549,6 +549,13 @@ class AvitoParser:
                 )
             except ValueError:
                 return None
+
+            # Время «из будущего» — это вчера (переход через полночь).
+            # Скипаем.
+            if result > now:
+                return None
+
+            return result
 
         # Относительные форматы.
         relative_patterns = (
@@ -712,8 +719,6 @@ class AvitoParser:
             year_text = month_match.group(3)
             year = int(year_text) if year_text else now.year
 
-            # Если год не указан и дата оказалась в будущем,
-            # вероятно, объявление опубликовано в прошлом году.
             hour = 0
             minute = 0
 
@@ -754,7 +759,6 @@ class AvitoParser:
         Пробует извлечь дату из одного HTML-элемента.
         """
 
-        # Сначала проверяем структурированные атрибуты.
         attributes = (
             "datetime",
             "content",
@@ -783,7 +787,6 @@ class AvitoParser:
                 if parsed:
                     return parsed
 
-        # Затем текст элемента.
         text = tag.get_text(
             " ",
             strip=True,
@@ -899,8 +902,6 @@ class AvitoParser:
 
         # ----------------------------------------------------
         # Способ 4. HTML-атрибуты, связанные с датой.
-        # Точечные селекторы вместо find_all(True) — быстрее
-        # и без ложных срабатываний на плеерах/видео.
         # ----------------------------------------------------
 
         date_attribute_names = (
@@ -930,8 +931,6 @@ class AvitoParser:
 
         # ----------------------------------------------------
         # Способ 5. Элементы, в классах которых есть date/time/publish.
-        # Используем CSS-селектор по подстроке класса вместо
-        # полного обхода дерева.
         # ----------------------------------------------------
 
         for tag in card.select(
@@ -1101,9 +1100,6 @@ class AvitoParser:
             )
 
             if published_at is None:
-                # Debug-лог: покажет, есть ли тег даты в карточке
-                # и что в нём. По одному прогону станет понятно,
-                # это проблема формата или отсутствия элемента.
                 date_tag = card.select_one(
                     '[data-marker="item-date"]'
                 )
@@ -1137,194 +1133,212 @@ class AvitoParser:
 
         return items
 
-     # ========================================================
-    # OPTIONAL FALLBACK: DOBOR ДАТЫ СО СТРАНИЦЫ ОБЪЯВЛЕНИЯ
+    # ========================================================
+    # OPTIONAL FALLBACK: ДОБОР ДАТЫ СО СТРАНИЦЫ ОБЪЯВЛЕНИЯ
     # ========================================================
 
     async def _fetch_published_at_from_item(
         self,
         url: str | None,
+        page=None,
         timeout_ms: int = 60000,
-        retries: int = 1,
-    ) -> datetime | None:
+        max_retries: int = 2,
+        base_delay: float = 2.0,
+    ) -> tuple[datetime | None, int | None]:
         """
         Загружает страницу объявления и пытается извлечь
-        published_at из метаданных.
+        published_at. Возвращает (datetime, http_status).
+
+        429/403/439 → экспоненциальный бэкофф:
+            base_delay * 2**attempt + jitter(0..1.5s)
         """
 
         if not url or not self.context:
-            return None
+            return None, None
 
-        last_error: Exception | None = None
+        own_page = page is None
 
-        for attempt in range(retries + 1):
+        if own_page:
             page = await self.context.new_page()
+            await page.route("**/*", self._block_heavy_resources)
 
-            try:
-                async def block_heavy_resources(route):
-                    resource_type = route.request.resource_type
+        last_status: int | None = None
 
-                    if resource_type in ("image", "media", "font"):
-                        await route.abort()
-                        return
+        try:
+            html: str | None = None
 
-                    request_url = route.request.url.lower()
+            for attempt in range(max_retries + 1):
+                try:
+                    response = await page.goto(
+                        url,
+                        wait_until="domcontentloaded",
+                        timeout=timeout_ms,
+                    )
+                    last_status = response.status if response else None
 
-                    heavy_domains = (
-                        "mc.yandex.ru",
-                        "google-analytics.com",
-                        "yandex.ru/clck",
-                        "top-fwz1.mail.ru",
+                except Exception as exc:
+                    log.warning(
+                        "AvitoParser: goto error (attempt %d/%d): %s | %s",
+                        attempt + 1,
+                        max_retries + 1,
+                        type(exc).__name__,
+                        url,
                     )
 
-                    if any(
-                        domain in request_url
-                        for domain in heavy_domains
-                    ):
-                        await route.abort()
-                        return
+                    if attempt < max_retries:
+                        delay = (
+                            base_delay * (2 ** attempt)
+                            + random.uniform(0, 1.5)
+                        )
+                        await asyncio.sleep(delay)
+                        continue
 
-                    await route.continue_()
+                    return None, last_status
 
-                await page.route("**/*", block_heavy_resources)
+                if last_status in (403, 429, 439):
+                    if attempt < max_retries:
+                        delay = (
+                            base_delay * (2 ** attempt)
+                            + random.uniform(0, 1.5)
+                        )
+                        log.warning(
+                            "AvitoParser: HTTP %s — backoff %.1fs "
+                            "(attempt %d/%d) | %s",
+                            last_status,
+                            delay,
+                            attempt + 1,
+                            max_retries + 1,
+                            url,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
 
-                await page.goto(
-                    url,
-                    wait_until="domcontentloaded",
-                    timeout=timeout_ms,
-                )
+                    log.error(
+                        "AvitoParser: HTTP %s after %d attempts — "
+                        "give up | %s",
+                        last_status,
+                        max_retries + 1,
+                        url,
+                    )
+                    return None, last_status
+
+                # Успех — читаем HTML и выходим из цикла.
                 html = await page.content()
+                break
 
-            except Exception as exc:
-                last_error = exc
-                log.warning(
-                    "AvitoParser: добор даты — попытка %d/%d не удалась | %s | %s",
-                    attempt + 1,
-                    retries + 1,
-                    type(exc).__name__,
-                    url,
+            if html is None:
+                return None, last_status
+
+            soup = BeautifulSoup(html, "html.parser")
+
+            for selector in (
+                '[data-marker="item-view/item-date"]',
+                'meta[itemprop="datePublished"]',
+                'meta[property="article:published_time"]',
+                'time[datetime]',
+            ):
+                tag = soup.select_one(selector)
+
+                if not tag:
+                    continue
+
+                value = (
+                    tag.get("content")
+                    or tag.get("datetime")
+                    or tag.get_text(" ", strip=True)
                 )
-                html = None
 
-            finally:
+                if not value:
+                    continue
+
+                parsed = (
+                    self._parse_datetime_value(value)
+                    or self._parse_russian_date(value)
+                )
+
+                if parsed:
+                    return parsed, last_status
+
+            return None, last_status
+
+        finally:
+            if own_page:
                 try:
                     await page.close()
                 except Exception:
                     pass
 
-            if html:
-                soup = BeautifulSoup(html, "html.parser")
-
-                for selector in (
-                    '[data-marker="item-view/item-date"]',
-                    'meta[itemprop="datePublished"]',
-                    'meta[property="article:published_time"]',
-                    'time[datetime]',
-                ):
-                    tag = soup.select_one(selector)
-
-                    if not tag:
-                        continue
-
-                    value = (
-                        tag.get("content")
-                        or tag.get("datetime")
-                        or tag.get_text(" ", strip=True)
-                    )
-
-                    if not value:
-                        continue
-
-                    parsed = (
-                        self._parse_datetime_value(value)
-                        or self._parse_russian_date(value)
-                    )
-
-                    if parsed:
-                        return parsed
-
-                return None
-
-            if attempt < retries:
-                await asyncio.sleep(2.0 + attempt * 1.5)
-
-        if last_error is not None:
-            log.error(
-                "AvitoParser: добор даты не удался после %d попыток | %s | %s",
-                retries + 1,
-                type(last_error).__name__,
-                url,
-            )
-
-        return None
-
     async def enrich_missing_dates(
         self,
         items: list[dict],
         delay: tuple[float, float] = (1.5, 3.0),
+        max_retries: int = 2,
     ) -> None:
         """
-        Опционально: добирает published_at со страницы объявления
-        для карточек, где дата не найдена в поисковой выдаче.
+        Добирает published_at со страницы объявления для карточек,
+        где дата не найдена в поисковой выдаче.
 
-        Меняет items in-place. Вызывать явно после parse_items,
-        если даты критичны. Между запросами — случайная задержка,
-        чтобы не получить 429 от Avito.
+        - одна вкладка на весь прогон;
+        - 429/403/439 → экспоненциальный бэкофф внутри фетчера;
+        - адаптивная задержка: при rate-limit penalty растёт,
+          при нормальных ответах медленно спадает.
         """
 
-        for item in items:
-            if item.get("published_at"):
-                continue
+        if not items:
+            return
 
-            if not item.get("url"):
-                continue
+        if not self.context:
+            await self.start()
 
-            published_at = (
-                await self._fetch_published_at_from_item(
-                    item["url"]
-                )
+        base_low, base_high = delay
+        penalty = 0.0
+
+        page = await self.context.new_page()
+
+        try:
+            await page.route(
+                "**/*",
+                self._block_heavy_resources,
             )
 
-            if published_at:
-                item["published_at"] = (
-                    published_at.isoformat()
+            for item in items:
+                if item.get("published_at"):
+                    continue
+
+                if not item.get("url"):
+                    continue
+
+                published_at, status = (
+                    await self._fetch_published_at_from_item(
+                        item["url"],
+                        page=page,
+                        max_retries=max_retries,
+                    )
                 )
 
-            await asyncio.sleep(
-                random.uniform(*delay)
-            )
-    async def enrich_missing_dates(
-        self,
-        items: list[dict],
-        delay: tuple[float, float] = (1.5, 3.0),
-    ) -> None:
-        """
-        Опционально: добирает published_at со страницы объявления
-        для карточек, где дата не найдена в поисковой выдаче.
+                if status in (403, 429, 439):
+                    penalty = min(penalty + 5.0, 30.0)
+                    log.warning(
+                        "AvitoParser: rate limit (HTTP %s) — "
+                        "увеличиваю задержку до +%.1fs",
+                        status,
+                        penalty,
+                    )
+                else:
+                    penalty = max(penalty - 1.0, 0.0)
 
-        Меняет items in-place. Вызывать явно после parse_items,
-        если даты критичны. Между запросами — случайная задержка,
-        чтобы не получить 429 от Avito.
-        """
+                if published_at:
+                    item["published_at"] = (
+                        published_at.isoformat()
+                    )
 
-        for item in items:
-            if item.get("published_at"):
-                continue
-
-            if not item.get("url"):
-                continue
-
-            published_at = (
-                await self._fetch_published_at_from_item(
-                    item["url"]
-                )
-            )
-
-            if published_at:
-                item["published_at"] = (
-                    published_at.isoformat()
+                await asyncio.sleep(
+                    random.uniform(base_low, base_high)
+                    + penalty
                 )
 
-            await asyncio.sleep(
-                random.uniform(*delay)
-            )
+        finally:
+            try:
+                await page.close()
+            except Exception:
+                pass
