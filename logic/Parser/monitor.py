@@ -66,6 +66,11 @@ PROXY_FALLBACK_ATTEMPTS = 1  # ровно одна резервная попыт
 RATE_LIMIT_PAUSE_MIN = max(180, int(MONITOR_RATE_LIMIT_BACKOFF_SEC))
 RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 
+# Максимум карточек без published_at, для которых за один цикл
+# добирается дата со страницы объявления. Защита от PROCESS_TIMEOUT
+# и от 429 при большом количестве карточек.
+ENRICH_MAX_PER_CYCLE = 10
+
 FETCH_OK = "ok"
 FETCH_NETWORK_ERROR = "network_error"
 FETCH_RESTRICTED = "restricted"
@@ -514,6 +519,110 @@ async def _fetch_with_one_backup(
 
 
 # ============================================================
+# ПРЕДФИЛЬТР КАРТОЧЕК ДО ДОБОРА ДАТЫ
+# ============================================================
+
+
+def _prefilter_items(
+    search_id: int,
+    items: list[ParserItem],
+) -> list[ParserItem]:
+    """
+    Отсекает всё, что заведомо не будет отправлено, чтобы не гонять
+    enrich_missing_dates по уже виденному и по явно старому.
+
+    С датой и старше MIN_AGE_SEC / из будущего / <= checkpoint —
+    помечается seen и в кандидаты не попадает.
+    Без даты — остаётся кандидатом (возраст без даты не узнать).
+    """
+    seen_ids = _seen.setdefault(search_id, set())
+    now = datetime.now(timezone.utc)
+    checkpoint = _last_check.get(search_id)
+
+    candidates: list[ParserItem] = []
+    skipped_seen = 0
+    skipped_old = 0
+
+    for item in items:
+        item_id = _id(item)
+        if not item_id or item_id in seen_ids:
+            skipped_seen += 1
+            continue
+
+        published_at = _date(item)
+        if published_at is not None:
+            age_sec = (now - published_at).total_seconds()
+            if age_sec < 0 or age_sec > MIN_AGE_SEC:
+                _remember(search_id, item_id)
+                skipped_old += 1
+                continue
+            if checkpoint is not None and published_at <= checkpoint:
+                _remember(search_id, item_id)
+                skipped_old += 1
+                continue
+
+        candidates.append(item)
+
+    if skipped_seen or skipped_old:
+        log.info(
+            "monitor: поиск %s — предфильтр: seen=%d, old=%d, кандидатов=%d",
+            search_id,
+            skipped_seen,
+            skipped_old,
+            len(candidates),
+        )
+
+    return candidates
+
+
+async def _enrich_candidates(
+    parser: AvitoParser,
+    search_id: int,
+    candidates: list[ParserItem],
+) -> None:
+    """
+    Добирает published_at только для кандидатов без даты,
+    и не больше ENRICH_MAX_PER_CYCLE за цикл.
+    """
+    if not candidates:
+        return
+
+    no_date = [
+        item for item in candidates
+        if _value(item, "published_at") is None and _date(item) is None
+    ]
+
+    if not no_date:
+        return
+
+    if len(no_date) > ENRICH_MAX_PER_CYCLE:
+        log.warning(
+            "monitor: поиск %s — карточек без даты %d, "
+            "добираю только первые %d",
+            search_id,
+            len(no_date),
+            ENRICH_MAX_PER_CYCLE,
+        )
+        no_date = no_date[:ENRICH_MAX_PER_CYCLE]
+
+    log.info(
+        "monitor: поиск %s — добираю дату для %d карточек",
+        search_id,
+        len(no_date),
+    )
+
+    try:
+        await parser.enrich_missing_dates(no_date)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception(
+            "monitor: поиск %s — ошибка enrich_missing_dates",
+            search_id,
+        )
+
+
+# ============================================================
 # НОВИЗНА, published_at И ЛИМИТ 1200 СЕКУНД
 # ============================================================
 
@@ -657,11 +766,17 @@ async def _process_search(
         _stats["avito_errors"] += 1
         return result
 
-    # ← вставка: добираем даты для карточек без published_at
-    await parser.enrich_missing_dates(items)
+    # 1. Предфильтр: сразу отсекаем seen и заведомо старое.
+    candidates = _prefilter_items(search_id, items)
 
-    await _process_items(bot, row, items)
+    # 2. Добор даты только для кандидатов без published_at,
+    #    с ограничением ENRICH_MAX_PER_CYCLE.
+    await _enrich_candidates(parser, search_id, candidates)
+
+    # 3. Финальная фильтрация + отправка.
+    await _process_items(bot, row, candidates)
     return FETCH_OK
+
 
 # ============================================================
 # ОСНОВНОЙ ЦИКЛ МОНИТОРИНГА
@@ -674,7 +789,8 @@ async def monitor_loop(bot: Bot) -> None:
         "monitor: запущен на Camoucat | пауза между поисками=%d-%d сек | "
         "между циклами=%d-%d сек | scrape timeout=%d-%d сек | "
         "пул прокси=%d | резервных попыток при сетевом сбое=%d | "
-        "возраст объявления не более %d сек | CAPTCHA solver выключен",
+        "возраст объявления не более %d сек | enrich max=%d | "
+        "CAPTCHA solver выключен",
         SEARCH_PAUSE_MIN,
         SEARCH_PAUSE_MAX,
         CHECK_INTERVAL_MIN,
@@ -684,6 +800,7 @@ async def monitor_loop(bot: Bot) -> None:
         PROXY_POOL_LIMIT,
         PROXY_FALLBACK_ATTEMPTS,
         MIN_AGE_SEC,
+        ENRICH_MAX_PER_CYCLE,
     )
 
     while True:
