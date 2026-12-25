@@ -7,12 +7,17 @@ CAPTCHA solver отключён.
 одна резервная загрузка через другой прокси из PostgreSQL.
 HTTP 403/429/439 обрабатываются как ограничения доступа:
 текущий цикл запросов прекращается и выдерживается пауза.
+
+Первый запуск (один раз за жизнь процесса) отправляет ADMIN_IDS
+одно тестовое объявление из первой ссылки — без записи в _seen
+и без create_notification.
 """
 
 import asyncio
 import inspect
 import random
 import re
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -25,6 +30,7 @@ from logic.Tg.usersparser import send_new_item
 from system.Bd import oberkared, porster
 from system.Logger import get_logger
 from system.conf.CONFIG import (
+    ADMIN_IDS,
     MONITOR_CHECK_INTERVAL_SEC,
     MONITOR_RATE_LIMIT_BACKOFF_SEC,
     MONITOR_SCRAPE_TIMEOUT_SEC,
@@ -58,7 +64,7 @@ WARMUP_MAX = 30
 
 SCRAPE_TIMEOUT_MIN = max(int(MONITOR_SCRAPE_TIMEOUT_SEC), 75)
 SCRAPE_TIMEOUT_MAX = SCRAPE_TIMEOUT_MIN + 30
-PROCESS_TIMEOUT = 300
+PROCESS_TIMEOUT = 600
 
 PROXY_POOL_LIMIT = 10
 PROXY_FALLBACK_ATTEMPTS = 1  # ровно одна резервная попытка при сетевом сбое
@@ -69,7 +75,7 @@ RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 # Максимум карточек без published_at, для которых за один цикл
 # добирается дата со страницы объявления. Защита от PROCESS_TIMEOUT
 # и от 429 при большом количестве карточек.
-ENRICH_MAX_PER_CYCLE = 40
+ENRICH_MAX_PER_CYCLE = 30
 
 FETCH_OK = "ok"
 FETCH_NETWORK_ERROR = "network_error"
@@ -95,11 +101,14 @@ _stats = {
 }
 
 _last_check: dict[int, datetime] = {}
-_seen: dict[int, set[str]] = {}
+_seen: dict[int, "OrderedDict[str, None]"] = {}
 
 # Состояние смены прокси по HTTP-ограничениям.
 _sticky_proxy: str | None = None
 _restricted_count: int = 0
+
+# Одно тестовое сообщение админу за жизнь процесса.
+_test_sent: bool = False
 
 
 # ============================================================
@@ -215,12 +224,14 @@ def _date(item: Any) -> datetime | None:
 
 
 def _remember(search_id: int, item_id: str) -> None:
+    """FIFO-кэш виденных ID: вытесняется самый старый."""
     if not item_id:
         return
-    ids = _seen.setdefault(search_id, set())
-    ids.add(item_id)
+    ids = _seen.setdefault(search_id, OrderedDict())
+    ids[item_id] = None
+    ids.move_to_end(item_id)
     while len(ids) > SEEN_LIMIT:
-        ids.pop()
+        ids.popitem(last=False)
 
 
 def _exception_status(exc: BaseException) -> int | None:
@@ -519,6 +530,92 @@ async def _fetch_with_one_backup(
 
 
 # ============================================================
+# ТЕСТОВОЕ ОБЪЯВЛЕНИЕ АДМИНУ (ОДИН РАЗ ЗА ЖИЗНЬ ПРОЦЕССА)
+# ============================================================
+
+
+async def _send_test_to_admin(
+    bot: Bot,
+    parser: AvitoParser,
+    searches: list[dict],
+) -> bool:
+    """
+    Одна тестовая отправка: 1 объявление из 1 ссылки — всем ADMIN_IDS.
+
+    Не пишет в _seen и не вызывает create_notification: обычный цикл
+    потом независимо отправит это объявление пользователю.
+    Возвращает True при успехе хотя бы одному админу.
+    """
+    if not ADMIN_IDS:
+        log.warning("monitor: тест — ADMIN_IDS пуст, пропуск")
+        return False
+
+    candidates = [
+        row for row in searches[:3]
+        if str(row.get("url") or "").strip()
+    ]
+    if not candidates:
+        log.warning("monitor: тест — нет поисков с url")
+        return False
+
+    for row in candidates:
+        search_id = int(row["search_id"])
+        url = str(row["url"]).strip()
+
+        try:
+            result, items = await _fetch_items(parser, url, search_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception(
+                "monitor: тест — ошибка fetch поиска %s",
+                search_id,
+            )
+            continue
+
+        if result != FETCH_OK or not items:
+            log.info(
+                "monitor: тест — поиск %s пуст (result=%s)",
+                search_id,
+                result,
+            )
+            continue
+
+        item = items[0]
+        item_id = _id(item)
+        sent_any = False
+
+        for admin_id in sorted(ADMIN_IDS):
+            try:
+                sent = await send_new_item(bot, admin_id, item)
+            except Exception:
+                log.exception(
+                    "monitor: тест — ошибка отправки админу %s",
+                    admin_id,
+                )
+                sent = False
+
+            if sent:
+                sent_any = True
+                log.info(
+                    "monitor: тест — объявление %s отправлено админу %s",
+                    item_id,
+                    admin_id,
+                )
+
+        if sent_any:
+            log.info(
+                "monitor: тест — успешно (search_id=%s, item=%s)",
+                search_id,
+                item_id,
+            )
+            return True
+
+    log.warning("monitor: тест — не удалось (все попытки пусты)")
+    return False
+
+
+# ============================================================
 # ПРЕДФИЛЬТР КАРТОЧЕК ДО ДОБОРА ДАТЫ
 # ============================================================
 
@@ -535,7 +632,7 @@ def _prefilter_items(
     помечается seen и в кандидаты не попадает.
     Без даты — остаётся кандидатом (возраст без даты не узнать).
     """
-    seen_ids = _seen.setdefault(search_id, set())
+    seen_ids = _seen.setdefault(search_id, OrderedDict())
     now = datetime.now(timezone.utc)
     checkpoint = _last_check.get(search_id)
 
@@ -565,7 +662,7 @@ def _prefilter_items(
 
     if skipped_seen or skipped_old:
         log.info(
-            "monitor: поиск %s — предфильтр: seen=%d, old=%d, кандидатов=%d",
+            "monitor: поиск %s — prefilter seen_hit=%d old=%d candidates=%d",
             search_id,
             skipped_seen,
             skipped_old,
@@ -637,7 +734,7 @@ async def _process_items(
     now = datetime.now(timezone.utc)
     checkpoint = _last_check.get(search_id)
 
-    seen_ids = _seen.setdefault(search_id, set())
+    seen_ids = _seen.setdefault(search_id, OrderedDict())
     all_ok = True
     sent_count = 0
     skipped_old = 0
@@ -784,13 +881,14 @@ async def _process_search(
 
 
 async def monitor_loop(bot: Bot) -> None:
-    global _sticky_proxy, _restricted_count
+    global _sticky_proxy, _restricted_count, _test_sent
     log.info(
         "monitor: запущен на Camoucat | пауза между поисками=%d-%d сек | "
         "между циклами=%d-%d сек | scrape timeout=%d-%d сек | "
         "пул прокси=%d | резервных попыток при сетевом сбое=%d | "
         "возраст объявления не более %d сек | enrich max=%d | "
-        "CAPTCHA solver выключен",
+        "process timeout=%d сек | CAPTCHA solver выключен | "
+        "ADMIN_IDS=%s",
         SEARCH_PAUSE_MIN,
         SEARCH_PAUSE_MAX,
         CHECK_INTERVAL_MIN,
@@ -801,6 +899,8 @@ async def monitor_loop(bot: Bot) -> None:
         PROXY_FALLBACK_ATTEMPTS,
         MIN_AGE_SEC,
         ENRICH_MAX_PER_CYCLE,
+        PROCESS_TIMEOUT,
+        sorted(ADMIN_IDS) if ADMIN_IDS else "пусто",
     )
 
     while True:
@@ -835,6 +935,16 @@ async def monitor_loop(bot: Bot) -> None:
                     "monitor: Camoucat запущен; основной прокси: %s",
                     "без прокси" if primary_proxy is None else "из пула БД",
                 )
+
+                # Тест админу — один раз за жизнь процесса.
+                if not _test_sent and ADMIN_IDS:
+                    try:
+                        if await _send_test_to_admin(bot, parser, searches):
+                            _test_sent = True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        log.exception("monitor: тест — необработанная ошибка")
 
                 for index, row in enumerate(searches):
                     search_id = row.get("search_id")
