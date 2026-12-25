@@ -75,7 +75,7 @@ RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 # Максимум карточек без published_at, для которых за один цикл
 # добирается дата со страницы объявления. Защита от PROCESS_TIMEOUT
 # и от 429 при большом количестве карточек.
-ENRICH_MAX_PER_CYCLE = 30
+ENRICH_MAX_PER_CYCLE = 40
 
 FETCH_OK = "ok"
 FETCH_NETWORK_ERROR = "network_error"
