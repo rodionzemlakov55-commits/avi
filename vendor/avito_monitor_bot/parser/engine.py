@@ -24,6 +24,15 @@ log = logging.getLogger(__name__)
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 
 
+# Маркеры исключений, означающих "target/context/browser мёртв".
+_TARGET_CLOSED_MARKERS = (
+    "TargetClosed",
+    "TargetCrashed",
+    "BrowserClosed",
+    "ConnectionClosed",
+)
+
+
 class AvitoParser:
     """
     Автономный парсер Avito на Camoucat.
@@ -263,6 +272,56 @@ class AvitoParser:
             return
 
         await route.continue_()
+
+    # ========================================================
+    # TARGET CLOSED HELPERS
+    # ========================================================
+
+    @staticmethod
+    def _is_target_closed_error(exc: BaseException) -> bool:
+        """True, если исключение означает мёртвый page/context/browser."""
+        name = type(exc).__name__
+        return any(marker in name for marker in _TARGET_CLOSED_MARKERS)
+
+    @staticmethod
+    def _is_page_alive(page) -> bool:
+        if page is None:
+            return False
+        try:
+            return not page.is_closed()
+        except Exception:
+            return False
+
+    async def _new_enrich_page(self):
+        """Создаёт новую page с блокировкой тяжёлых ресурсов."""
+        if not self.context:
+            return None
+        try:
+            page = await self.context.new_page()
+            await page.route("**/*", self._block_heavy_resources)
+            return page
+        except Exception:
+            log.exception("AvitoParser: cannot create enrich page")
+            return None
+
+    async def _recreate_page_or_browser(self):
+        """
+        Пытается пересоздать page в текущем context.
+        Если context мёртв — закрывает и перезапускает браузер.
+        """
+        if self.context is not None:
+            page = await self._new_enrich_page()
+            if page is not None:
+                return page
+
+        log.warning("AvitoParser: context dead - restarting browser")
+        try:
+            await self.close()
+            await self.start()
+            return await self._new_enrich_page()
+        except Exception:
+            log.exception("AvitoParser: cannot restart browser")
+            return None
 
     # ========================================================
     # GET PAGE HTML
@@ -1144,30 +1203,49 @@ class AvitoParser:
         timeout_ms: int = 60000,
         max_retries: int = 2,
         base_delay: float = 2.0,
-    ) -> tuple[datetime | None, int | None]:
+    ) -> tuple[datetime | None, int | None, bool]:
         """
         Загружает страницу объявления и пытается извлечь
-        published_at. Возвращает (datetime, http_status).
+        published_at. Возвращает (datetime, http_status, page_dead).
+
+        page_dead=True — page/target/browser мёртв, вызывающий должен
+        пересоздать page (или браузер) и не тратить ретраи.
+
+        Для НЕ-target исключений (TimeoutError и т.п.) поведение
+        прежнее: до max_retries попыток с экспоненциальным бэкоффом.
+        Для TargetClosedError ретраи не делаются — сразу page_dead=True.
 
         429/403/439 → экспоненциальный бэкофф:
             base_delay * 2**attempt + jitter(0..1.5s)
         """
 
         if not url or not self.context:
-            return None, None
+            return None, None, False
 
         own_page = page is None
 
         if own_page:
-            page = await self.context.new_page()
-            await page.route("**/*", self._block_heavy_resources)
+            page = await self._new_enrich_page()
+            if page is None:
+                return None, None, True
 
         last_status: int | None = None
+        page_dead = False
 
         try:
             html: str | None = None
 
             for attempt in range(max_retries + 1):
+                if not self._is_page_alive(page):
+                    log.warning(
+                        "AvitoParser: page closed before attempt %d/%d | %s",
+                        attempt + 1,
+                        max_retries + 1,
+                        url,
+                    )
+                    page_dead = True
+                    break
+
                 try:
                     response = await page.goto(
                         url,
@@ -1177,6 +1255,17 @@ class AvitoParser:
                     last_status = response.status if response else None
 
                 except Exception as exc:
+                    if self._is_target_closed_error(exc):
+                        log.warning(
+                            "AvitoParser: target closed (attempt %d/%d) — "
+                            "no retries, page must be recreated | %s",
+                            attempt + 1,
+                            max_retries + 1,
+                            url,
+                        )
+                        page_dead = True
+                        break
+
                     log.warning(
                         "AvitoParser: goto error (attempt %d/%d): %s | %s",
                         attempt + 1,
@@ -1193,7 +1282,7 @@ class AvitoParser:
                         await asyncio.sleep(delay)
                         continue
 
-                    return None, last_status
+                    return None, last_status, page_dead
 
                 if last_status in (403, 429, 439):
                     if attempt < max_retries:
@@ -1220,14 +1309,28 @@ class AvitoParser:
                         max_retries + 1,
                         url,
                     )
-                    return None, last_status
+                    return None, last_status, page_dead
 
                 # Успех — читаем HTML и выходим из цикла.
-                html = await page.content()
-                break
+                try:
+                    html = await page.content()
+                except Exception as exc:
+                    if self._is_target_closed_error(exc):
+                        log.warning(
+                            "AvitoParser: target closed while reading "
+                            "content | %s",
+                            url,
+                        )
+                        page_dead = True
+                    else:
+                        log.exception(
+                            "AvitoParser: cannot read page content | %s",
+                            url,
+                        )
+                    break
 
             if html is None:
-                return None, last_status
+                return None, last_status, page_dead
 
             soup = BeautifulSoup(html, "html.parser")
 
@@ -1257,9 +1360,9 @@ class AvitoParser:
                 )
 
                 if parsed:
-                    return parsed, last_status
+                    return parsed, last_status, page_dead
 
-            return None, last_status
+            return None, last_status, page_dead
 
         finally:
             if own_page:
@@ -1281,7 +1384,10 @@ class AvitoParser:
         - одна вкладка на весь прогон;
         - 429/403/439 → экспоненциальный бэкофф внутри фетчера;
         - адаптивная задержка: при rate-limit penalty растёт,
-          при нормальных ответах медленно спадает.
+          при нормальных ответах медленно спадает;
+        - TargetClosedError → page пересоздаётся, при мёртвом
+          context перезапускается браузер; после MAX_CONSECUTIVE_DEAD
+          подряд смертей enrich-батч прерывается.
         """
 
         if not items:
@@ -1293,14 +1399,12 @@ class AvitoParser:
         base_low, base_high = delay
         penalty = 0.0
 
-        page = await self.context.new_page()
+        MAX_CONSECUTIVE_DEAD = 3
+        consecutive_dead = 0
+
+        page = await self._new_enrich_page()
 
         try:
-            await page.route(
-                "**/*",
-                self._block_heavy_resources,
-            )
-
             for item in items:
                 if item.get("published_at"):
                     continue
@@ -1308,7 +1412,21 @@ class AvitoParser:
                 if not item.get("url"):
                     continue
 
-                published_at, status = (
+                # Page умерла между карточками — пересоздаём заранее.
+                if not self._is_page_alive(page):
+                    log.warning(
+                        "AvitoParser: enrich page dead - recreating before "
+                        "item %s",
+                        item.get("id"),
+                    )
+                    page = await self._recreate_page_or_browser()
+                    if page is None:
+                        log.error(
+                            "AvitoParser: no live page - aborting enrich batch",
+                        )
+                        break
+
+                published_at, status, page_dead = (
                     await self._fetch_published_at_from_item(
                         item["url"],
                         page=page,
@@ -1316,6 +1434,56 @@ class AvitoParser:
                     )
                 )
 
+                if page_dead:
+                    consecutive_dead += 1
+                    log.warning(
+                        "AvitoParser: target closed during enrich "
+                        "(consecutive=%d/%d) | %s",
+                        consecutive_dead,
+                        MAX_CONSECUTIVE_DEAD,
+                        item.get("id"),
+                    )
+
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+
+                    page = await self._recreate_page_or_browser()
+
+                    if consecutive_dead >= MAX_CONSECUTIVE_DEAD:
+                        log.error(
+                            "AvitoParser: %d consecutive target closures — "
+                            "aborting enrich batch",
+                            consecutive_dead,
+                        )
+                        break
+
+                    if page is not None:
+                        # Одна повторная попытка для текущей карточки
+                        # на свежей page.
+                        published_at, status, page_dead = (
+                            await self._fetch_published_at_from_item(
+                                item["url"],
+                                page=page,
+                                max_retries=1,
+                            )
+                        )
+
+                        if page_dead:
+                            consecutive_dead += 1
+                        else:
+                            consecutive_dead = 0
+                            if published_at:
+                                item["published_at"] = (
+                                    published_at.isoformat()
+                                )
+                            await asyncio.sleep(
+                                random.uniform(base_low, base_high),
+                            )
+                    continue
+
+                # Обычный путь.
                 if status in (403, 429, 439):
                     penalty = min(penalty + 5.0, 30.0)
                     log.warning(
@@ -1326,6 +1494,7 @@ class AvitoParser:
                     )
                 else:
                     penalty = max(penalty - 1.0, 0.0)
+                    consecutive_dead = 0
 
                 if published_at:
                     item["published_at"] = (
@@ -1338,7 +1507,8 @@ class AvitoParser:
                 )
 
         finally:
-            try:
-                await page.close()
-            except Exception:
-                pass
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
