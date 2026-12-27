@@ -8,7 +8,8 @@ CAPTCHA solver отключён.
 HTTP 403/429/439 обрабатываются как ограничения доступа:
 текущий цикл запросов прекращается и выдерживается пауза.
 При HTTP 429 дополнительно вызывается внешний API смены IP
-(параметры берутся из переменных окружения IP_ROTATE_*).
+(mobileproxy.space: GET с proxy_key в query; параметры из окружения
+IP_ROTATE_URL и IP_ROTATE_API_TOKEN).
 
 Первый запуск (один раз за жизнь процесса) отправляет ADMIN_IDS
 одно тестовое объявление из первой ссылки — без записи в _seen
@@ -88,43 +89,43 @@ FETCH_ERROR = "error"
 
 
 # ============================================================
-# СМЕНА IP ПРИ 429 (внешний API, параметры из окружения)
+# СМЕНА IP ПРИ 429 (mobileproxy.space, GET + proxy_key)
 # ============================================================
 
 _IP_ROTATE_URL = os.getenv("IP_ROTATE_URL", "").strip()
 _IP_ROTATE_API_TOKEN = os.getenv("IP_ROTATE_API_TOKEN", "").strip()
-_IP_ROTATE_PROXY_ID = os.getenv("IP_ROTATE_PROXY_ID", "").strip()
 _IP_ROTATE_TIMEOUT_SEC = 30
 
 
 async def _rotate_ip_on_429(search_id: int | None = None) -> None:
-    """Меняет IP прокси через внешний API при получении HTTP 429.
+    """Меняет IP прокси через mobileproxy.space при получении HTTP 429.
+
+    Эндпоинт вызывается как:
+        GET {IP_ROTATE_URL}?proxy_key={IP_ROTATE_API_TOKEN}&format=json
 
     Параметры берутся из переменных окружения:
-      - IP_ROTATE_URL        — URL эндпоинта
-      - IP_ROTATE_API_TOKEN  — Bearer-токен
-      - IP_ROTATE_PROXY_ID   — ID прокси
+      - IP_ROTATE_URL        — https://changeip.mobileproxy.space/
+      - IP_ROTATE_API_TOKEN  — proxy_key из ЛК mobileproxy.space
+
     При отсутствии любой из них — предупреждение в лог и пропуск.
     """
-    if not (_IP_ROTATE_URL and _IP_ROTATE_API_TOKEN and _IP_ROTATE_PROXY_ID):
+    if not (_IP_ROTATE_URL and _IP_ROTATE_API_TOKEN):
         log.warning(
-            "monitor: 429 — IP_ROTATE_URL/IP_ROTATE_API_TOKEN/"
-            "IP_ROTATE_PROXY_ID не заданы в окружении; смена IP пропущена",
+            "monitor: 429 — IP_ROTATE_URL/IP_ROTATE_API_TOKEN не заданы "
+            "в окружении; смена IP пропущена",
         )
         return
 
-    headers = {
-        "Authorization": f"Bearer {_IP_ROTATE_API_TOKEN}",
-        "Content-Type": "application/json",
+    params = {
+        "proxy_key": _IP_ROTATE_API_TOKEN,
+        "format": "json",
     }
-    payload = {"proxy_id": _IP_ROTATE_PROXY_ID}
 
     try:
         async with httpx.AsyncClient(timeout=_IP_ROTATE_TIMEOUT_SEC) as client:
-            response = await client.post(
+            response = await client.get(
                 _IP_ROTATE_URL,
-                headers=headers,
-                json=payload,
+                params=params,
             )
         log.info(
             "monitor: 429 — смена IP (search=%s) status=%s body=%s",
@@ -947,7 +948,7 @@ async def monitor_loop(bot: Bot) -> None:
         "пул прокси=%d | резервных попыток при сетевом сбое=%d | "
         "возраст объявления не более %d сек | enrich max=%d | "
         "process timeout=%d сек | CAPTCHA solver выключен | "
-        "смена IP при 429: url=%s proxy_id=%s | "
+        "смена IP при 429: url=%s proxy_key=%s | "
         "ADMIN_IDS=%s",
         SEARCH_PAUSE_MIN,
         SEARCH_PAUSE_MAX,
@@ -960,8 +961,8 @@ async def monitor_loop(bot: Bot) -> None:
         MIN_AGE_SEC,
         ENRICH_MAX_PER_CYCLE,
         PROCESS_TIMEOUT,
-        "задан" if _IP_ROTATE_URL else "не задан",
-        _IP_ROTATE_PROXY_ID or "не задан",
+        _IP_ROTATE_URL or "не задан",
+        "задан" if _IP_ROTATE_API_TOKEN else "не задан",
         sorted(ADMIN_IDS) if ADMIN_IDS else "пусто",
     )
 
