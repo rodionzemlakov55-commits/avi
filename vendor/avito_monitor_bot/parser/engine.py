@@ -43,6 +43,18 @@ _TARGET_CLOSED_MESSAGE_MARKERS = (
 )
 
 
+class RateLimitedDuringEnrich(RuntimeError):
+    """Сигнал monitor.py: enrich прерван из-за серии HTTP 429.
+
+    Monitor должен выставить cycle_restricted=True и уйти
+    в RATE_LIMIT_PAUSE, а не продолжать жечь IP.
+    """
+
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"rate limited during enrich (HTTP {status})")
+
+
 class AvitoParser:
     """
     Автономный парсер Avito на Camoucat.
@@ -1406,11 +1418,15 @@ class AvitoParser:
 
         - одна вкладка на весь прогон;
         - 429/403/439 → экспоненциальный бэкофф внутри фетчера;
-        - адаптивная задержка: при rate-limit penalty растёт,
-          при нормальных ответах медленно спадает;
+        - адаптивная задержка: при rate-limit penalty растёт
+          (потолок +30s), при нормальных ответах медленно спадает;
         - TargetClosedError → page пересоздаётся, при мёртвом
           context перезапускается браузер; после MAX_CONSECUTIVE_DEAD
           подряд смертей enrich-батч прерывается;
+        - 429-серия: после MAX_CONSECUTIVE_429 подряд ограничений
+          enrich-батч прерывается и пробрасывает
+          RateLimitedDuringEnrich — monitor выставляет
+          cycle_restricted=True и уходит в RATE_LIMIT_PAUSE;
         - общий бюджет ENRICH_BUDGET_SEC (480 с) < PROCESS_TIMEOUT
           (600 с): enrich гарантированно укладывается в бюджет поиска.
         """
@@ -1426,6 +1442,11 @@ class AvitoParser:
 
         MAX_CONSECUTIVE_DEAD = 3
         consecutive_dead = 0
+
+        # Circuit breaker для 429: после N подряд ограничений —
+        # прекращаем enrich-батч, чтобы не добивать IP.
+        MAX_CONSECUTIVE_429 = 3
+        consecutive_429 = 0
 
         # Бюджет enrich: 480 с < PROCESS_TIMEOUT (600 с).
         # Запас: загрузка списка ≤ 56.5 с + служебные паузы.
@@ -1530,16 +1551,35 @@ class AvitoParser:
 
                 # Обычный путь.
                 if status in (403, 429, 439):
+                    consecutive_429 += 1
                     penalty = min(penalty + 5.0, 30.0)
                     log.warning(
                         "AvitoParser: rate limit (HTTP %s) — "
-                        "увеличиваю задержку до +%.1fs",
+                        "увеличиваю задержку до +%.1fs "
+                        "(consecutive_429=%d/%d)",
                         status,
                         penalty,
+                        consecutive_429,
+                        MAX_CONSECUTIVE_429,
                     )
+
+                    if consecutive_429 >= MAX_CONSECUTIVE_429:
+                        log.error(
+                            "AvitoParser: %d consecutive HTTP %s — "
+                            "aborting enrich batch (processed=%d/%d)",
+                            consecutive_429,
+                            status,
+                            processed,
+                            len(items),
+                        )
+                        # Пробрасываем наружу: monitor должен выставить
+                        # cycle_restricted=True и уйти в RATE_LIMIT_PAUSE.
+                        raise RateLimitedDuringEnrich(status)
+
                 else:
                     penalty = max(penalty - 1.0, 0.0)
                     consecutive_dead = 0
+                    consecutive_429 = 0
 
                 if published_at:
                     item["published_at"] = (
