@@ -29,7 +29,10 @@ from zoneinfo import ZoneInfo
 import httpx
 from aiogram import Bot
 
-from vendor.avito_monitor_bot.parser.engine import AvitoParser
+from vendor.avito_monitor_bot.parser.engine import (
+    AvitoParser,
+    RateLimitedDuringEnrich,
+)
 from .cookies import load_cookies, apply_cookies_to_parser
 from logic.Tg.usersparser import send_new_item
 from system.Bd import oberkared, porster
@@ -61,6 +64,8 @@ log = get_logger(__name__)
 #       timeout_ms=30s × max_retries=1 → максимум 60s на карточку
 #   - enrich_missing_dates:
 #       ENRICH_BUDGET_SEC = 480s
+#       MAX_CONSECUTIVE_DEAD = 3
+#       MAX_CONSECUTIVE_429 = 2
 #
 # monitor.py:
 #   - SCRAPE_TIMEOUT_MIN = max(..., 75s) → запас > 56.5s
@@ -842,7 +847,10 @@ async def _enrich_candidates(
     - карточка: 2 попытки × 30 с = 60 с максимум;
     - общий бюджет ENRICH_BUDGET_SEC = 480 с;
     - TargetClosedError → пересоздание page без ретраев на мёртвом
-      объекте; после MAX_CONSECUTIVE_DEAD смертей батч прерывается.
+      объекте; после MAX_CONSECUTIVE_DEAD (3) смертей батч прерывается;
+    - серия HTTP 429 (MAX_CONSECUTIVE_429 = 3) → RateLimitedDuringEnrich
+      пробрасывается наружу; _process_search вернёт FETCH_RESTRICTED,
+      а monitor_loop уйдёт в RATE_LIMIT_PAUSE.
     """
     if not candidates:
         return
@@ -874,6 +882,15 @@ async def _enrich_candidates(
     try:
         await parser.enrich_missing_dates(no_date)
     except asyncio.CancelledError:
+        raise
+    except RateLimitedDuringEnrich as exc:
+        log.warning(
+            "monitor: поиск %s — enrich прерван из-за серии HTTP %s; "
+            "цикл будет остановлен с паузой RATE_LIMIT",
+            search_id,
+            exc.status,
+        )
+        # Пробрасываем наверх: _process_search вернёт FETCH_RESTRICTED.
         raise
     except Exception:
         log.exception(
@@ -1031,7 +1048,20 @@ async def _process_search(
 
     # 2. Добор даты только для кандидатов без published_at,
     #    с ограничением ENRICH_MAX_PER_CYCLE и ENRICH_BUDGET_SEC (480 с).
-    await _enrich_candidates(parser, search_id, candidates)
+    try:
+        await _enrich_candidates(parser, search_id, candidates)
+    except RateLimitedDuringEnrich as exc:
+        # enrich прерван из-за серии 429 — трактуем весь поиск
+        # как restricted, чтобы monitor_loop остановил цикл и ушёл
+        # в RATE_LIMIT_PAUSE.
+        _stats["rate_limit_events"] += 1
+        _stats["avito_errors"] += 1
+        log.warning(
+            "monitor: поиск %s — enrich прерван по HTTP %s → FETCH_RESTRICTED",
+            search_id,
+            exc.status,
+        )
+        return FETCH_RESTRICTED
 
     # 3. Финальная фильтрация + отправка.
     await _process_items(bot, row, candidates)
