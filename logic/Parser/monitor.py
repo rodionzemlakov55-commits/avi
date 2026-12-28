@@ -50,6 +50,28 @@ log = get_logger(__name__)
 # ============================================================
 # НАСТРОЙКИ — значения тестового монитора
 # ============================================================
+#
+# ВАЖНО: согласование таймаутов с engine.py (Playwright).
+#
+# engine.py:
+#   - get_page_html (список):
+#       goto 45s + wait_for_selector 10s + wait_for_timeout 1.5s
+#       → максимум ~56.5s на одну загрузку списка
+#   - _fetch_published_at_from_item (карточка):
+#       timeout_ms=30s × max_retries=1 → максимум 60s на карточку
+#   - enrich_missing_dates:
+#       ENRICH_BUDGET_SEC = 480s
+#
+# monitor.py:
+#   - SCRAPE_TIMEOUT_MIN = max(..., 75s) → запас > 56.5s
+#   - PROCESS_TIMEOUT = 600s
+#     worst-case один поиск (backup-путь):
+#       45s (goto timeout, primary) + 45s (goto timeout, backup)
+#       + 480s (enrich) + telegram ≈ 583s < 600s
+#     типичный путь (без backup):
+#       56.5s (список) + 480s (enrich) + telegram ≈ 540s < 600s
+#
+# Значения ниже менять только вместе с engine.py.
 
 HEADLESS = True
 AVITO_TZ = ZoneInfo("Europe/Moscow")
@@ -67,8 +89,14 @@ CHECK_INTERVAL_MAX = CHECK_INTERVAL_MIN + 360
 WARMUP_MIN = 5
 WARMUP_MAX = 30
 
+# Camoucat-таймаут вокруг engine.get_page_html.
+# 75s > 56.5s (максимум Playwright внутри get_page_html) → внешний
+# wait_for не срабатывает раньше Playwright.
 SCRAPE_TIMEOUT_MIN = max(int(MONITOR_SCRAPE_TIMEOUT_SEC), 75)
 SCRAPE_TIMEOUT_MAX = SCRAPE_TIMEOUT_MIN + 30
+
+# Внешний бюджет на весь поиск (включая enrich).
+# Должен быть > 56.5 + 480 (см. расчёт выше).
 PROCESS_TIMEOUT = 600
 
 PROXY_POOL_LIMIT = 10
@@ -80,12 +108,61 @@ RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 # Максимум карточек без published_at, для которых за один цикл
 # добирается дата со страницы объявления. Защита от PROCESS_TIMEOUT
 # и от 429 при большом количестве карточек.
+#
+# Внутри engine.enrich_missing_dates действует жёсткий бюджет
+# ENRICH_BUDGET_SEC = 480 с: при большом числе карточек добор
+# остановится раньше ENRICH_MAX_PER_CYCLE.
 ENRICH_MAX_PER_CYCLE = 40
 
 FETCH_OK = "ok"
 FETCH_NETWORK_ERROR = "network_error"
 FETCH_RESTRICTED = "restricted"
 FETCH_ERROR = "error"
+
+
+# ============================================================
+# TARGET CLOSED DETECTION
+# ============================================================
+#
+# Playwright/Camoucat при мёртвом page/context/browser бросает
+# TargetClosedError или generic Error с текстом
+# "Target page, context or browser has been closed".
+# Детектим оба варианта — иначе ошибка уйдёт в общую ветку
+# FETCH_ERROR и резервная попытка не запустится.
+#
+# ВАЖНО: TargetClosedError — это НЕ сетевая ошибка. Он обрабатывается
+# отдельно: как сигнал «браузер/page мёртв, нужен свежий».
+# В engine.get_page_html исключение сейчас перехватывается и
+# возвращается None → _fetch_items видит None → FETCH_NETWORK_ERROR →
+# одна резервная попытка с новым браузером. Этот детект — страховка
+# на случай, если исключение всё-таки пробьётся наружу.
+
+_TARGET_CLOSED_MARKERS = (
+    "TargetClosed",
+    "TargetCrashed",
+    "BrowserClosed",
+    "ConnectionClosed",
+)
+
+_TARGET_CLOSED_MESSAGE_MARKERS = (
+    "target closed",
+    "target page, context or browser has been closed",
+    "target crashed",
+    "browser has been closed",
+    "connection closed",
+)
+
+
+def _is_target_closed_error(exc: BaseException) -> bool:
+    """True, если исключение означает мёртвый page/context/browser."""
+    name = type(exc).__name__
+    if any(marker in name for marker in _TARGET_CLOSED_MARKERS):
+        return True
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in _TARGET_CLOSED_MESSAGE_MARKERS
+    )
 
 
 # ============================================================
@@ -490,6 +567,20 @@ async def _fetch_items(
                 await _rotate_ip_on_429(search_id)
             log.warning("monitor: поиск %s — HTTP %s", search_id, status)
             return FETCH_RESTRICTED, None
+
+        # TargetClosedError — мёртвый браузер/page. Это НЕ сетевая ошибка,
+        # но лечится тем же способом: одна резервная попытка с новым
+        # браузером (новый AvitoParser в _fetch_with_one_backup).
+        # Отдельная ветка — чтобы не попасть в общий FETCH_ERROR и
+        # не потерять резервную попытку.
+        if _is_target_closed_error(exc):
+            log.warning(
+                "monitor: поиск %s — target closed (browser/page dead): %s",
+                search_id,
+                type(exc).__name__,
+            )
+            return FETCH_NETWORK_ERROR, None
+
         if _is_network_error(exc):
             log.warning(
                 "monitor: поиск %s — сетевая ошибка: %s",
@@ -512,6 +603,12 @@ async def _fetch_items(
         log.warning("monitor: поиск %s — получен HTTP %s", search_id, status)
         return FETCH_RESTRICTED, None
 
+    # engine.get_page_html перехватывает исключения (в том числе
+    # TargetClosedError) и возвращает None — здесь мы уже не можем
+    # отличить сбой от пустой страницы. Возвращаем FETCH_NETWORK_ERROR:
+    # это триггерит одну резервную попытку с новым браузером
+    # (новый AvitoParser), что и нужно для восстановления после
+    # мёртвого page/context/browser.
     if not html:
         log.warning("monitor: поиск %s — HTML не получен", search_id)
         return FETCH_NETWORK_ERROR, None
@@ -740,6 +837,12 @@ async def _enrich_candidates(
     """
     Добирает published_at только для кандидатов без даты,
     и не больше ENRICH_MAX_PER_CYCLE за цикл.
+
+    Внутри parser.enrich_missing_dates:
+    - карточка: 2 попытки × 30 с = 60 с максимум;
+    - общий бюджет ENRICH_BUDGET_SEC = 480 с;
+    - TargetClosedError → пересоздание page без ретраев на мёртвом
+      объекте; после MAX_CONSECUTIVE_DEAD смертей батч прерывается.
     """
     if not candidates:
         return
@@ -927,7 +1030,7 @@ async def _process_search(
     candidates = _prefilter_items(search_id, items)
 
     # 2. Добор даты только для кандидатов без published_at,
-    #    с ограничением ENRICH_MAX_PER_CYCLE.
+    #    с ограничением ENRICH_MAX_PER_CYCLE и ENRICH_BUDGET_SEC (480 с).
     await _enrich_candidates(parser, search_id, candidates)
 
     # 3. Финальная фильтрация + отправка.
