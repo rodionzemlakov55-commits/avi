@@ -32,6 +32,16 @@ _TARGET_CLOSED_MARKERS = (
     "ConnectionClosed",
 )
 
+# Текстовые маркеры: Playwright/Camoucat иногда бросают generic Error
+# с сообщением "Target page, context or browser has been closed".
+_TARGET_CLOSED_MESSAGE_MARKERS = (
+    "target closed",
+    "target page, context or browser has been closed",
+    "target crashed",
+    "browser has been closed",
+    "connection closed",
+)
+
 
 class AvitoParser:
     """
@@ -281,7 +291,13 @@ class AvitoParser:
     def _is_target_closed_error(exc: BaseException) -> bool:
         """True, если исключение означает мёртвый page/context/browser."""
         name = type(exc).__name__
-        return any(marker in name for marker in _TARGET_CLOSED_MARKERS)
+        if any(marker in name for marker in _TARGET_CLOSED_MARKERS):
+            return True
+        message = str(exc).lower()
+        return any(
+            marker in message
+            for marker in _TARGET_CLOSED_MESSAGE_MARKERS
+        )
 
     @staticmethod
     def _is_page_alive(page) -> bool:
@@ -346,10 +362,14 @@ class AvitoParser:
 
             clean_url = clear_avito_url(url)
 
+            # 45000 мс < минимального Camoucat-таймаута (75 с):
+            # 45 + 10 (wait_for_selector) + 1.5 (wait_for_timeout)
+            # = 56.5 с — Playwright гарантированно отваливается
+            # раньше внешнего wait_for.
             response = await page.goto(
                 clean_url,
                 wait_until="domcontentloaded",
-                timeout=60000,
+                timeout=45000,
             )
 
             if response:
@@ -1200,8 +1220,8 @@ class AvitoParser:
         self,
         url: str | None,
         page=None,
-        timeout_ms: int = 60000,
-        max_retries: int = 2,
+        timeout_ms: int = 30_000,
+        max_retries: int = 1,
         base_delay: float = 2.0,
     ) -> tuple[datetime | None, int | None, bool]:
         """
@@ -1217,6 +1237,9 @@ class AvitoParser:
 
         429/403/439 → экспоненциальный бэкофф:
             base_delay * 2**attempt + jitter(0..1.5s)
+
+        Тайминги согласованы с Camoucat:
+        - timeout_ms = 30 000, max_retries = 1 → ≤ 60 с на карточку.
         """
 
         if not url or not self.context:
@@ -1375,7 +1398,7 @@ class AvitoParser:
         self,
         items: list[dict],
         delay: tuple[float, float] = (1.5, 3.0),
-        max_retries: int = 2,
+        max_retries: int = 1,
     ) -> None:
         """
         Добирает published_at со страницы объявления для карточек,
@@ -1387,7 +1410,9 @@ class AvitoParser:
           при нормальных ответах медленно спадает;
         - TargetClosedError → page пересоздаётся, при мёртвом
           context перезапускается браузер; после MAX_CONSECUTIVE_DEAD
-          подряд смертей enrich-батч прерывается.
+          подряд смертей enrich-батч прерывается;
+        - общий бюджет ENRICH_BUDGET_SEC (480 с) < PROCESS_TIMEOUT
+          (600 с): enrich гарантированно укладывается в бюджет поиска.
         """
 
         if not items:
@@ -1402,6 +1427,12 @@ class AvitoParser:
         MAX_CONSECUTIVE_DEAD = 3
         consecutive_dead = 0
 
+        # Бюджет enrich: 480 с < PROCESS_TIMEOUT (600 с).
+        # Запас: загрузка списка ≤ 56.5 с + служебные паузы.
+        ENRICH_BUDGET_SEC = 480.0
+        enrich_started = asyncio.get_event_loop().time()
+        processed = 0
+
         page = await self._new_enrich_page()
 
         try:
@@ -1411,6 +1442,19 @@ class AvitoParser:
 
                 if not item.get("url"):
                     continue
+
+                if (
+                    asyncio.get_event_loop().time() - enrich_started
+                    > ENRICH_BUDGET_SEC
+                ):
+                    log.warning(
+                        "AvitoParser: enrich budget %.0f сек исчерпан — "
+                        "останавливаю добор даты (обработано %d из %d)",
+                        ENRICH_BUDGET_SEC,
+                        processed,
+                        len(items),
+                    )
+                    break
 
                 # Page умерла между карточками — пересоздаём заранее.
                 if not self._is_page_alive(page):
@@ -1481,6 +1525,7 @@ class AvitoParser:
                             await asyncio.sleep(
                                 random.uniform(base_low, base_high),
                             )
+                            processed += 1
                     continue
 
                 # Обычный путь.
@@ -1505,6 +1550,7 @@ class AvitoParser:
                     random.uniform(base_low, base_high)
                     + penalty
                 )
+                processed += 1
 
         finally:
             if page is not None:
