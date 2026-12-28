@@ -112,7 +112,7 @@ RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 # Внутри engine.enrich_missing_dates действует жёсткий бюджет
 # ENRICH_BUDGET_SEC = 480 с: при большом числе карточек добор
 # остановится раньше ENRICH_MAX_PER_CYCLE.
-ENRICH_MAX_PER_CYCLE = 40
+ENRICH_MAX_PER_CYCLE = 30
 
 FETCH_OK = "ok"
 FETCH_NETWORK_ERROR = "network_error"
