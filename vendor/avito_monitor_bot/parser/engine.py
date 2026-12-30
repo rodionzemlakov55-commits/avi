@@ -44,6 +44,25 @@ _TARGET_CLOSED_MESSAGE_MARKERS = (
     "connection closed",
 )
 
+# [PATCH 3] Сессионные cookies Avito, привязанные к IP/сессии.
+# После ротации IP они невалидны → 429 на первом же запросе.
+_STALE_COOKIE_NAMES = frozenset({
+    "cssid", "cssid_exp",
+    "pow_challenge", "pow_solved",
+    "_avisc", "srv_id",
+    "luri", "sx", "csprefid",
+})
+
+# [PATCH 7] Маркеры антибот-страницы, отданной с HTTP 200.
+_PROTECTION_HTML_MARKERS = (
+    "firewallcaptcha",
+    "firewallpow",
+    "pow_challenge",
+    "проверка безопасности",
+    "доступ ограничен",
+    "подтвердите, что вы не робот",
+)
+
 
 class RateLimitedDuringEnrich(RuntimeError):
     """Сигнал monitor.py: enrich прерван из-за серии HTTP 429.
@@ -79,7 +98,7 @@ class ParserTimeouts:
     # enrich_missing_dates (батч)
     enrich_delay_sec: tuple[float, float] = (1.5, 3.0)
     enrich_max_retries: int = 1
-    enrich_budget_sec: float = 480.0
+    enrich_budget_sec: float = 720.0
     enrich_max_consecutive_dead: int = 3
     enrich_max_consecutive_429: int = 3
     enrich_penalty_step_sec: float = 5.0
@@ -123,6 +142,9 @@ class AvitoParser:
         self.context = None
 
         self.last_status: int | None = None
+
+        # [PATCH 4] отпечаток cookies для логов monitor'а
+        self._monitor_cookies_fingerprint: str | None = None
 
     # ========================================================
     # PROXY
@@ -310,6 +332,76 @@ class AvitoParser:
         return len(prepared)
 
     # ========================================================
+    # [PATCH 3] CLEAN STALE SESSION COOKIES
+    # ========================================================
+
+    async def _clear_stale_session_cookies(self) -> int:
+        """Удаляет cookies, привязанные к старому IP/сессии.
+
+        После ротации IP cssid/pow_challenge/pow_solved/_avisc становятся
+        невалидными: Avito видит их с нового IP и отвечает 429/403.
+        Чистим их, чтобы Avito выдал свежие через Set-Cookie.
+        """
+        if self.context is None:
+            return 0
+
+        try:
+            cookies = await self.context.cookies()
+        except Exception:
+            log.exception(
+                "AvitoParser: cannot read cookies for cleanup"
+            )
+            return 0
+
+        stale = [
+            c for c in cookies
+            if c.get("name") in _STALE_COOKIE_NAMES
+        ]
+        if not stale:
+            return 0
+
+        try:
+            await self.context.clear_cookies()
+
+            keep = [
+                c for c in cookies
+                if c.get("name") not in _STALE_COOKIE_NAMES
+            ]
+            if keep:
+                prepared = []
+                for c in keep:
+                    item = {
+                        "name": c["name"],
+                        "value": c["value"],
+                        "domain": c.get("domain") or ".avito.ru",
+                        "path": c.get("path") or "/",
+                        "secure": bool(c.get("secure", False)),
+                        "httpOnly": bool(c.get("httpOnly", False)),
+                    }
+                    if c.get("expires") and c["expires"] > 0:
+                        item["expires"] = c["expires"]
+                    same_site = c.get("sameSite")
+                    if same_site in ("Strict", "Lax", "None"):
+                        item["sameSite"] = same_site
+                    prepared.append(item)
+                if prepared:
+                    await self.context.add_cookies(prepared)
+
+            log.info(
+                "AvitoParser: cleared %d stale session cookies "
+                "(kept %d of %d)",
+                len(stale),
+                len(cookies) - len(stale),
+                len(cookies),
+            )
+            return len(stale)
+        except Exception:
+            log.exception(
+                "AvitoParser: failed to clear stale cookies"
+            )
+            return 0
+
+    # ========================================================
     # RESOURCE BLOCKER (shared)
     # ========================================================
 
@@ -361,62 +453,112 @@ class AvitoParser:
         except Exception:
             return False
 
+    # [PATCH 7] HTML отдан HTTP 200, но это антибот-страница.
+    @staticmethod
+    def _is_protection_html(html: str | None) -> bool:
+        if not html:
+            return False
+        text = html.lower()
+        return any(
+            marker in text
+            for marker in _PROTECTION_HTML_MARKERS
+        )
+
     async def _new_enrich_page(self):
         """Создаёт новую page с блокировкой тяжёлых ресурсов."""
         if not self.context:
             return None
         try:
             page = await self.context.new_page()
-            await page.route("**/*", self._block_heavy_resources)
+            await page.route(
+                "**/*", self._block_heavy_resources
+            )
             return page
         except Exception:
-            log.exception("AvitoParser: cannot create enrich page")
+            log.exception(
+                "AvitoParser: cannot create enrich page"
+            )
             return None
 
+    # [PATCH 2] После рестарта браузера context пустой — грузим cookies.
     async def _recreate_page_or_browser(self):
         """
         Пытается пересоздать page в текущем context.
-        Если context мёртв — закрывает и перезапускает браузер.
+        Если context мёртв — закрывает и перезапускает браузер
+        и перезагружает cookies (иначе Avito отвечает 429).
         """
         if self.context is not None:
             page = await self._new_enrich_page()
             if page is not None:
                 return page
 
-        log.warning("AvitoParser: context dead - restarting browser")
+        log.warning(
+            "AvitoParser: context dead - restarting browser"
+        )
         try:
             await self.close()
             await self.start()
+
+            reloaded = await self._reload_cookies()
+            if reloaded:
+                log.info(
+                    "AvitoParser: cookies reloaded after "
+                    "browser restart: %d",
+                    reloaded,
+                )
+            else:
+                log.warning(
+                    "AvitoParser: no cookies reloaded after "
+                    "browser restart",
+                )
+
             return await self._new_enrich_page()
         except Exception:
-            log.exception("AvitoParser: cannot restart browser")
+            log.exception(
+                "AvitoParser: cannot restart browser"
+            )
             return None
 
     # ========================================================
     # IP ROTATION + COOKIES RELOAD
     # ========================================================
 
-    async def _try_rotate_ip(self, search_id: int | None = None) -> bool:
+    async def _try_rotate_ip(
+        self, search_id: int | None = None
+    ) -> bool:
         """Вызывает rotate_ip_callback (передан monitor'ом).
 
         Возвращает True, если ротация прошла успешно.
         Никогда не бросает наружу.
+        [PATCH 3] После успешной ротации чистит stale cookies.
         """
         if self.rotate_ip_callback is None:
             return False
 
         try:
-            result = self.rotate_ip_callback(search_id=search_id)
+            result = self.rotate_ip_callback(
+                search_id=search_id
+            )
             if inspect.isawaitable(result):
                 result = await result
-            return bool(result)
+            rotated = bool(result)
+            if rotated:
+                # Cookies привязаны к старому IP — чистим,
+                # чтобы Avito перевыдал их через Set-Cookie.
+                await self._clear_stale_session_cookies()
+            return rotated
         except Exception:
-            log.exception("AvitoParser: rotate_ip_callback failed")
+            log.exception(
+                "AvitoParser: rotate_ip_callback failed"
+            )
             return False
 
     async def _reload_cookies(self) -> int:
         """Перезагружает cookies в текущий context через callback monitor'а."""
-        if self.reload_cookies_callback is None or self.context is None:
+        if (
+            self.reload_cookies_callback is None
+            or self.context is None
+        ):
             return 0
 
         try:
@@ -425,16 +567,20 @@ class AvitoParser:
                 result = await result
             return int(result or 0)
         except Exception:
-            log.exception("AvitoParser: reload cookies failed")
+            log.exception(
+                "AvitoParser: reload cookies failed"
+            )
             return 0
 
     # ========================================================
     # GET PAGE HTML
     # ========================================================
 
+    # [PATCH 6] 1 ретрай на 429 листинга с backoff 3-5 с.
     async def get_page_html(
         self,
         url: str,
+        max_429_retries: int = 1,
     ) -> str | None:
 
         if not self.context:
@@ -452,21 +598,39 @@ class AvitoParser:
 
             clean_url = clear_avito_url(url)
 
-            # 45 + 10 + 1.5 = 56.5 с < SCRAPE_TIMEOUT_MIN (75 с).
-            response = await page.goto(
-                clean_url,
-                wait_until="domcontentloaded",
-                timeout=t.list_goto_timeout_ms,
-            )
+            for attempt in range(max_429_retries + 1):
+                response = await page.goto(
+                    clean_url,
+                    wait_until="domcontentloaded",
+                    timeout=t.list_goto_timeout_ms,
+                )
 
-            if response:
-                self.last_status = response.status
+                if response:
+                    self.last_status = response.status
 
-            log.info(
-                "AvitoParser: HTTP %s | %s",
-                self.last_status,
-                page.url,
-            )
+                log.info(
+                    "AvitoParser: HTTP %s | %s (attempt %d/%d)",
+                    self.last_status,
+                    page.url,
+                    attempt + 1,
+                    max_429_retries + 1,
+                )
+
+                if self.last_status in (403, 429, 439):
+                    if attempt < max_429_retries:
+                        delay = 3.0 + random.uniform(0, 2.0)
+                        log.warning(
+                            "AvitoParser: HTTP %s — retry "
+                            "in %.1fs (attempt %d/%d)",
+                            self.last_status,
+                            delay,
+                            attempt + 1,
+                            max_429_retries + 1,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    break
+                break
 
             if self.last_status not in (403, 429, 439):
                 try:
@@ -719,7 +883,6 @@ class AvitoParser:
                 return None
 
             # Время «из будущего» — это вчера (переход через полночь).
-            # Скипаем.
             if result > now:
                 return None
 
@@ -813,7 +976,7 @@ class AvitoParser:
                     microsecond=0,
                 )
 
-        # Даты вида 20.12.2026 или 20.12.
+        # Даты в виде 20.12.2026 или 20.12.
         numeric_date = re.search(
             r"\b(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?\b",
             text,
@@ -1305,6 +1468,7 @@ class AvitoParser:
     # OPTIONAL FALLBACK: ДОБОР ДАТЫ СО СТРАНИЦЫ ОБЪЯВЛЕНИЯ
     # ========================================================
 
+    # [PATCH 7] + [PATCH 8] protection-page detection + корректный сброс html
     async def _fetch_published_at_from_item(
         self,
         url: str | None,
@@ -1321,11 +1485,14 @@ class AvitoParser:
         пересоздать page (или браузер) и не тратить ретраи.
 
         Для НЕ-target исключений (TimeoutError и т.п.) поведение
-        прежнее: до max_retries попыток с экспоненциальным бэкоффом.
+        прежнее: до max_retries попыток с экспоненциальным бэкдоффом.
         Для TargetClosedError ретраи не делаются — сразу page_dead=True.
 
-        429/403/439 → экспоненциальный бэкофф:
+        429/403/439 → экспоненциальный бэкдофф:
             base_delay * 2**attempt + jitter(0..item_backoff_jitter_sec)
+
+        [PATCH 7] Если HTTP 200, но HTML — антибот-страница,
+        трактуем как 429 и ретраим.
 
         Тайминги берутся из self.timeouts.
         """
@@ -1355,6 +1522,8 @@ class AvitoParser:
             html: str | None = None
 
             for attempt in range(max_retries + 1):
+                html = None  # [PATCH 7] сброс перед каждой попыткой
+
                 if not self._is_page_alive(page):
                     log.warning(
                         "AvitoParser: page closed before attempt %d/%d | %s",
@@ -1430,7 +1599,7 @@ class AvitoParser:
                     )
                     return None, last_status, page_dead
 
-                # Успех — читаем HTML и выходим из цикла.
+                # Успех — читаем HTML.
                 try:
                     html = await page.content()
                 except Exception as exc:
@@ -1447,6 +1616,28 @@ class AvitoParser:
                             url,
                         )
                     break
+
+                # [PATCH 7] HTTP 200, но HTML — антибот-страница.
+                if self._is_protection_html(html):
+                    log.warning(
+                        "AvitoParser: protection page in item HTML "
+                        "(attempt %d/%d) | %s",
+                        attempt + 1,
+                        max_retries + 1,
+                        url,
+                    )
+                    last_status = 429
+                    if attempt < max_retries:
+                        delay = (
+                            base_delay * (2 ** attempt)
+                            + random.uniform(0, t.item_backoff_jitter_sec)
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    return None, last_status, page_dead
+
+                # Настоящий успех.
+                break
 
             if html is None:
                 return None, last_status, page_dead
@@ -1502,7 +1693,7 @@ class AvitoParser:
         где дата не найдена в поисковой выдаче.
 
         - одна вкладка на весь прогон;
-        - 429/403/439 → экспоненциальный бэкофф внутри фетчера;
+        - 429/403/439 → экспоненциальный бэкдофф внутри фетчера;
         - адаптивная задержка: при rate-limit penalty растёт
           (потолок enrich_penalty_cap_sec), при нормальных ответах спадает;
         - TargetClosedError → page пересоздаётся, при мёртвом
@@ -1512,6 +1703,7 @@ class AvitoParser:
           ротация IP через rotate_ip_callback; при успехе:
             * перезапуск браузера (новый fingerprint),
             * перезагрузка cookies в новый context,
+            * [PATCH 3] чистка stale cookies (cssid/pow_*/_avisc),
             * прогрев enrich_rotation_wait_sec,
             * продолжение батча (до enrich_max_rotations раз);
           иначе — RateLimitedDuringEnrich;
@@ -1686,6 +1878,9 @@ class AvitoParser:
                                 await self.close()
                                 await self.start()
                                 await self._reload_cookies()
+                                # [PATCH 3] cookies.json содержит старые
+                                # cssid/pow_* — они невалидны для нового IP.
+                                await self._clear_stale_session_cookies()
                                 restarted = True
                             except Exception:
                                 log.exception(
