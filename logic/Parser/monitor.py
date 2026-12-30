@@ -118,7 +118,7 @@ ENRICH_PENALTY_STEP_SEC = 5.0
 ENRICH_PENALTY_CAP_SEC = 30.0
 ENRICH_PENALTY_DECAY_SEC = 1.0
 ENRICH_MAX_ROTATIONS = 3
-ENRICH_ROTATION_WAIT_SEC = 12.0
+ENRICH_ROTATION_WAIT_SEC = 30.0
 
 # ============================================================
 # РОТАЦИЯ IP
@@ -529,6 +529,7 @@ async def _create_parser(proxy: str | None) -> AvitoParser:
         headless=HEADLESS,
         timeouts=_build_timeouts(),
         rotate_ip_callback=_rotate_ip_on_429,
+        reload_cookies_callback=_load_cookies,
     )
     try:
         await parser.start()
@@ -1018,8 +1019,6 @@ async def _process_search(
     try:
         await _enrich_candidates(parser, search_id, candidates)
     except RateLimitedDuringEnrich as exc:
-        # enrich уже пробовал ротацию внутри (через callback).
-        # Если дошли сюда — ротация не помогла или лимит ротаций исчерпан.
         _stats["rate_limit_events"] += 1
         _stats["avito_errors"] += 1
         log.warning(
