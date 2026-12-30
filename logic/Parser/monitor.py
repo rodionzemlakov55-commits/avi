@@ -96,7 +96,6 @@ SCRAPE_TIMEOUT_MIN = max(int(MONITOR_SCRAPE_TIMEOUT_SEC), 75)
 SCRAPE_TIMEOUT_MAX = SCRAPE_TIMEOUT_MIN + 30
 
 # [PATCH 9] Внешний бюджет на весь поиск (включая enrich).
-# Было 600 — не хватало на 30 карточек, теперь 900 под 10 карточек.
 PROCESS_TIMEOUT = 900
 
 PROXY_POOL_LIMIT = 10
@@ -106,12 +105,9 @@ RATE_LIMIT_PAUSE_MIN = max(180, int(MONITOR_RATE_LIMIT_BACKOFF_SEC))
 RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 
 # [PATCH 9] Максимум карточек без published_at за цикл.
-# Было 30 при бюджете 480 с → 18-23 карточки сгорали навсегда.
-# Стало 10 при бюджете 720 с → укладываемся с запасом.
 ENRICH_MAX_PER_CYCLE = 10
 
-# [PATCH 1] TTL для карточек без даты. Пока не истёк — ретраим
-# в следующих циклах; после — переносим в _seen (сдаёмся).
+# [PATCH 1] TTL для карточек без даты.
 NO_DATE_TTL_SEC = 1800  # 30 мин
 
 # ============================================================
@@ -129,7 +125,6 @@ ITEM_BACKOFF_JITTER_SEC = 1.5
 
 ENRICH_DELAY_SEC = (1.5, 3.0)
 ENRICH_MAX_RETRIES = 1
-# [PATCH 9] Было 480.0. 10 карточек × ~64 с ≈ 640 с — с запасом.
 ENRICH_BUDGET_SEC = 720.0
 ENRICH_MAX_CONSECUTIVE_DEAD = 3
 ENRICH_MAX_CONSECUTIVE_429 = 3
@@ -272,7 +267,6 @@ _last_check: dict[int, datetime] = {}
 _seen: dict[int, "OrderedDict[str, None]"] = {}
 
 # [PATCH 1] Карточки без published_at: не в _seen, а в _pending_no_date.
-# Через NO_DATE_TTL_SEC они переезжают в _seen (сдаёмся).
 _pending_no_date: dict[int, dict[str, float]] = {}
 
 _sticky_proxy: str | None = None
@@ -508,11 +502,7 @@ def _is_protection_page(html: str | None) -> bool:
 
 
 def _cookies_fingerprint(cookies: list[dict]) -> str:
-    """Fingerprint сессионных cookies: cssid/pow_solved/_avisc/srv_id.
-
-    Если между загрузками fingerprint не меняется — cookies.json
-    устарел (Avito не перевыдал сессию). Видно в логе.
-    """
+    """Fingerprint сессионных cookies: cssid/pow_solved/_avisc/srv_id."""
     keys = ("cssid", "cssid_exp", "pow_solved", "_avisc", "srv_id")
     parts = []
     for c in cookies:
@@ -768,7 +758,6 @@ async def _fetch_with_one_backup(
     if result == FETCH_OK:
         return result, items
 
-    # [PATCH 5] Резервная попытка — и на сетевой сбой, и на 429 листинга.
     if result not in (FETCH_NETWORK_ERROR, FETCH_RESTRICTED):
         return result, items
 
@@ -805,7 +794,6 @@ async def _fetch_with_one_backup(
             log.info("monitor: поиск %s — резервная загрузка успешна", search_id)
             return backup_result, backup_items
 
-        # Возвращаем исходный результат — он информативнее.
         return result, items
 
     except asyncio.CancelledError:
