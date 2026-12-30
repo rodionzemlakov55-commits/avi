@@ -23,6 +23,11 @@ IP_ROTATE_URL и IP_ROTATE_API_TOKEN).
             cookies.json.
 [PATCH 5] Backup-прокси используется и на FETCH_RESTRICTED, а не только
             на FETCH_NETWORK_ERROR.
+[PATCH 10] При HTTP 429 после успешной ротации IP выполняется
+            refresh сессии (перезапуск браузера, перезагрузка cookies,
+            чистка stale-cookies, warmup) и один ретрай get_page_html.
+            Раньше ротация срабатывала, но ретрая не было — цикл
+            останавливался с паузой ~11 минут, хотя IP уже был свежий.
 """
 
 import asyncio
@@ -654,6 +659,64 @@ async def _close_parser(parser: AvitoParser | None) -> None:
 
 
 # ============================================================
+# [PATCH 10] REFRESH SESSION AFTER IP ROTATION
+# ============================================================
+
+
+async def _refresh_session_after_rotation(parser: AvitoParser) -> bool:
+    """Перезапускает браузер и получает свежую сессию Avito для нового IP.
+
+    Порядок важен:
+        1) close() — рвём старый context с cookies старого IP;
+        2) start() — новый Camoucat (новый fingerprint);
+        3) _load_cookies — cookies.json (там ещё старые cssid/pow_*);
+        4) _clear_stale_session_cookies — выкидываем привязанные к IP;
+        5) _warmup_fresh_session — Avito выдаёт новые Set-Cookie.
+
+    Возвращает True, если браузер перезапущен и страница готова
+    к ретраю. False — ретраить нельзя, надо останавливать цикл.
+    """
+    try:
+        await parser.close()
+        await parser.start()
+        await _load_cookies(parser)
+
+        # Чистим stale session cookies (cssid/pow_*/_avisc) — они
+        # привязаны к старому IP и вызовут 429 на первом же запросе.
+        try:
+            await parser._clear_stale_session_cookies()
+        except Exception:
+            log.exception(
+                "monitor: ошибка _clear_stale_session_cookies после ротации",
+            )
+
+        # Warmup: даём браузеру получить новые session cookies для нового IP.
+        try:
+            warmed = await parser._warmup_fresh_session()
+        except Exception:
+            warmed = False
+            log.exception("monitor: ошибка _warmup_fresh_session после ротации")
+
+        if not warmed:
+            log.warning(
+                "monitor: warmup не получил свежие session cookies — "
+                "ретрай может снова дать 429/439",
+            )
+        else:
+            log.info(
+                "monitor: сессия обновлена после ротации IP "
+                "(браузер перезапущен, cookies перезагружены)",
+            )
+        return True
+
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("monitor: не удалось обновить сессию после ротации")
+        return False
+
+
+# ============================================================
 # ЗАГРУЗКА И РАЗБОР СТРАНИЦЫ
 # ============================================================
 
@@ -688,8 +751,15 @@ async def _fetch_items(
     except Exception as exc:
         status = _exception_status(exc)
         if _is_restricted_status(status):
+            # [PATCH 10] При 429 — ротация + refresh + один ретрай.
             if status == 429:
-                await _rotate_ip_on_429(search_id)
+                retry_result = await _retry_after_rotation(
+                    parser=parser,
+                    url=url,
+                    search_id=search_id,
+                )
+                if retry_result is not None:
+                    return retry_result
             log.warning("monitor: поиск %s — HTTP %s", search_id, status)
             return FETCH_RESTRICTED, None
 
@@ -718,8 +788,15 @@ async def _fetch_items(
         status = None
 
     if _is_restricted_status(status):
+        # [PATCH 10] При 429 — ротация + refresh + один ретрай.
         if status == 429:
-            await _rotate_ip_on_429(search_id)
+            retry_result = await _retry_after_rotation(
+                parser=parser,
+                url=url,
+                search_id=search_id,
+            )
+            if retry_result is not None:
+                return retry_result
         log.warning("monitor: поиск %s — получен HTTP %s", search_id, status)
         return FETCH_RESTRICTED, None
 
@@ -732,6 +809,14 @@ async def _fetch_items(
             "monitor: поиск %s — обнаружена страница ограничения доступа",
             search_id,
         )
+        # [PATCH 10] Антибот-страница при 200 — тот же сценарий, что 429.
+        retry_result = await _retry_after_rotation(
+            parser=parser,
+            url=url,
+            search_id=search_id,
+        )
+        if retry_result is not None:
+            return retry_result
         return FETCH_RESTRICTED, None
 
     try:
@@ -742,6 +827,133 @@ async def _fetch_items(
         return FETCH_ERROR, None
 
     log.info("monitor: поиск %s — карточек получено: %d", search_id, len(items))
+    return FETCH_OK, items
+
+
+# [PATCH 10] Один ретрай после ротации IP.
+async def _retry_after_rotation(
+    parser: AvitoParser,
+    url: str,
+    search_id: int,
+) -> tuple[str, list[ParserItem] | None] | None:
+    """После 429/антибот-страницы: ротация → refresh сессии → 1 ретрай.
+
+    Возвращает:
+        (FETCH_OK, items) — ретрай удался;
+        (FETCH_NETWORK_ERROR, None) — ретрай дал сетевую ошибку/таймаут;
+        None — ротация/refresh/ретрай не удались, вызывающий должен
+            обработать как FETCH_RESTRICTED.
+    """
+    log.warning(
+        "monitor: поиск %s — 429; пробую ротацию IP + ретрай",
+        search_id,
+    )
+
+    # 1. Ротация IP (callback monitor'а). Внутри _try_rotate_ip
+    #    дополнительно вызывается _clear_stale_session_cookies.
+    rotated = False
+    try:
+        rotated = await parser._try_rotate_ip(search_id)
+    except Exception:
+        log.exception("monitor: поиск %s — _try_rotate_ip упал", search_id)
+        rotated = False
+
+    if not rotated:
+        log.warning(
+            "monitor: поиск %s — ротация IP не удалась/пропущена; "
+            "ретрай невозможен",
+            search_id,
+        )
+        return None
+
+    # 2. Refresh сессии: перезапуск браузера, перезагрузка cookies,
+    #    чистка stale-cookies, warmup свежей сессии Avito.
+    refreshed = await _refresh_session_after_rotation(parser)
+    if not refreshed:
+        log.error(
+            "monitor: поиск %s — не удалось обновить сессию после ротации; "
+            "ретрай невозможен",
+            search_id,
+        )
+        return None
+
+    # 3. Один ретрай get_page_html с новым IP и свежей сессией.
+    timeout2 = _jitter(SCRAPE_TIMEOUT_MIN, SCRAPE_TIMEOUT_MAX)
+    log.info(
+        "monitor: поиск %s — ретрай после ротации (timeout=%.1f сек)",
+        search_id,
+        timeout2,
+    )
+
+    try:
+        parser.last_status = None
+    except Exception:
+        pass
+
+    try:
+        html2 = await asyncio.wait_for(
+            parser.get_page_html(url),
+            timeout=timeout2,
+        )
+    except asyncio.CancelledError:
+        raise
+    except asyncio.TimeoutError:
+        log.warning(
+            "monitor: поиск %s — ретрай после ротации: таймаут HTML",
+            search_id,
+        )
+        return FETCH_NETWORK_ERROR, None
+    except Exception:
+        log.exception(
+            "monitor: поиск %s — ретрай после ротации: исключение",
+            search_id,
+        )
+        return None
+
+    status2 = getattr(parser, "last_status", None)
+    try:
+        status2 = int(status2) if status2 is not None else None
+    except (TypeError, ValueError):
+        status2 = None
+
+    if _is_restricted_status(status2):
+        log.warning(
+            "monitor: поиск %s — ретрай после ротации снова HTTP %s",
+            search_id,
+            status2,
+        )
+        return None
+
+    if not html2:
+        log.warning(
+            "monitor: поиск %s — ретрай после ротации: HTML не получен",
+            search_id,
+        )
+        return FETCH_NETWORK_ERROR, None
+
+    if _is_protection_page(html2):
+        log.warning(
+            "monitor: поиск %s — ретрай после ротации: снова страница "
+            "ограничения доступа",
+            search_id,
+        )
+        return None
+
+    try:
+        raw_items = parser.parse_items(html2) or []
+        items = [_as_item(item) for item in raw_items]
+    except Exception:
+        log.exception(
+            "monitor: поиск %s — ретрай после ротации: ошибка разбора",
+            search_id,
+        )
+        return FETCH_ERROR, None
+
+    log.info(
+        "monitor: поиск %s — ретрай после ротации успешен, карточек: %d",
+        search_id,
+        len(items),
+    )
     return FETCH_OK, items
 
 
