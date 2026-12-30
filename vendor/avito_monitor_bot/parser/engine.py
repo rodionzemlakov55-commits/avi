@@ -63,6 +63,11 @@ _PROTECTION_HTML_MARKERS = (
     "подтвердите, что вы не робот",
 )
 
+# [PATCH A] Какие cookies означают "свежая сессия получена от Avito".
+_FRESH_SESSION_COOKIE_NAMES = frozenset({
+    "cssid", "pow_solved", "_avisc",
+})
+
 
 class RateLimitedDuringEnrich(RuntimeError):
     """Сигнал monitor.py: enrich прерван из-за серии HTTP 429.
@@ -120,7 +125,9 @@ class AvitoParser:
     - извлечение карточек объявлений;
     - извлечение даты публикации published_at;
     - ротацию IP через callback (rotate_ip_callback) при 429;
-    - перезапуск браузера + перезагрузку cookies после ротации.
+    - перезапуск браузера + перезагрузку cookies после ротации;
+    - [PATCH A] warmup свежей сессии после ротации (получение
+      новых cssid/pow_solved/_avisc с нового IP).
     """
 
     def __init__(
@@ -400,6 +407,103 @@ class AvitoParser:
                 "AvitoParser: failed to clear stale cookies"
             )
             return 0
+
+    # ========================================================
+    # [PATCH A] WARMUP FRESH SESSION AFTER IP ROTATION
+    # ========================================================
+
+    async def _warmup_fresh_session(self) -> bool:
+        """После ротации IP: получить свежие session cookies с Avito.
+
+        Заходит на главную, ждёт пока браузерный JS решит PoW
+        и Avito выдаст Set-Cookie (cssid/pow_solved/_avisc) для
+        нового IP. Если главная не триггерит — fallback на листинг.
+
+        Возвращает True, если свежие session cookies получены.
+        """
+        if self.context is None:
+            return False
+
+        page = await self._new_enrich_page()
+        if page is None:
+            return False
+
+        async def _has_fresh_session() -> bool:
+            try:
+                cookies = await self.context.cookies()
+            except Exception:
+                return False
+            names = {
+                c.get("name")
+                for c in cookies
+            }
+            return bool(names & _FRESH_SESSION_COOKIE_NAMES)
+
+        try:
+            # 1. Главная — лёгкая страница, минимальный риск 429.
+            await page.goto(
+                "https://www.avito.ru/",
+                wait_until="domcontentloaded",
+                timeout=self.timeouts.list_goto_timeout_ms,
+            )
+
+            # Поллинг до 15 с — PoW решается не мгновенно.
+            for i in range(15):
+                if await _has_fresh_session():
+                    log.info(
+                        "AvitoParser: warmup — свежие session cookies "
+                        "получены с главной за %d с",
+                        i + 1,
+                    )
+                    return True
+                await page.wait_for_timeout(1000)
+
+            # 2. Fallback: листинг (более защищённый endpoint,
+            #    точно триггерит PoW).
+            log.warning(
+                "AvitoParser: warmup — главная не дала session cookies, "
+                "пробую листинг",
+            )
+            await page.goto(
+                "https://www.avito.ru/all/odezhda_obuv_aksessuary"
+                "?q=test&s=104",
+                wait_until="domcontentloaded",
+                timeout=self.timeouts.list_goto_timeout_ms,
+            )
+
+            for i in range(10):
+                if await _has_fresh_session():
+                    log.info(
+                        "AvitoParser: warmup — свежие session cookies "
+                        "получены с листинга за %d с",
+                        i + 1,
+                    )
+                    return True
+                await page.wait_for_timeout(1000)
+
+            # Не получили — логируем что есть.
+            cookies = await self.context.cookies()
+            names = sorted({
+                c.get("name")
+                for c in cookies
+            })
+            log.warning(
+                "AvitoParser: warmup — session cookies не получены. "
+                "Есть (%d): %s",
+                len(cookies),
+                names,
+            )
+            return False
+
+        except Exception:
+            log.exception("AvitoParser: warmup fresh session failed")
+            return False
+
+        finally:
+            try:
+                await page.close()
+            except Exception:
+                pass
 
     # ========================================================
     # RESOURCE BLOCKER (shared)
@@ -1468,7 +1572,8 @@ class AvitoParser:
     # OPTIONAL FALLBACK: ДОБОР ДАТЫ СО СТРАНИЦЫ ОБЪЯВЛЕНИЯ
     # ========================================================
 
-    # [PATCH 7] + [PATCH 8] protection-page detection + корректный сброс html
+    # [PATCH 7] protection-page detection + корректный сброс html
+    # [PATCH A2] clear_avito_url применяется к карточке перед goto
     async def _fetch_published_at_from_item(
         self,
         url: str | None,
@@ -1494,11 +1599,17 @@ class AvitoParser:
         [PATCH 7] Если HTTP 200, но HTML — антибот-страница,
         трактуем как 429 и ретраим.
 
+        [PATCH A2] URL карточки прогоняется через clear_avito_url
+        (вырезает slocation и s=104).
+
         Тайминги берутся из self.timeouts.
         """
 
         if not url or not self.context:
             return None, None, False
+
+        # [PATCH A2] Чистим URL карточки от slocation/s=104.
+        url_clean = clear_avito_url(url)
 
         t = self.timeouts
         if timeout_ms is None:
@@ -1529,14 +1640,14 @@ class AvitoParser:
                         "AvitoParser: page closed before attempt %d/%d | %s",
                         attempt + 1,
                         max_retries + 1,
-                        url,
+                        url_clean,
                     )
                     page_dead = True
                     break
 
                 try:
                     response = await page.goto(
-                        url,
+                        url_clean,
                         wait_until="domcontentloaded",
                         timeout=timeout_ms,
                     )
@@ -1549,7 +1660,7 @@ class AvitoParser:
                             "no retries, page must be recreated | %s",
                             attempt + 1,
                             max_retries + 1,
-                            url,
+                            url_clean,
                         )
                         page_dead = True
                         break
@@ -1559,7 +1670,7 @@ class AvitoParser:
                         attempt + 1,
                         max_retries + 1,
                         type(exc).__name__,
-                        url,
+                        url_clean,
                     )
 
                     if attempt < max_retries:
@@ -1585,17 +1696,17 @@ class AvitoParser:
                             delay,
                             attempt + 1,
                             max_retries + 1,
-                            url,
+                            url_clean,
                         )
                         await asyncio.sleep(delay)
                         continue
 
-                    log.error(
+                    log.warning(
                         "AvitoParser: HTTP %s after %d attempts — "
                         "give up | %s",
                         last_status,
                         max_retries + 1,
-                        url,
+                        url_clean,
                     )
                     return None, last_status, page_dead
 
@@ -1607,13 +1718,13 @@ class AvitoParser:
                         log.warning(
                             "AvitoParser: target closed while reading "
                             "content | %s",
-                            url,
+                            url_clean,
                         )
                         page_dead = True
                     else:
                         log.exception(
                             "AvitoParser: cannot read page content | %s",
-                            url,
+                            url_clean,
                         )
                     break
 
@@ -1624,7 +1735,7 @@ class AvitoParser:
                         "(attempt %d/%d) | %s",
                         attempt + 1,
                         max_retries + 1,
-                        url,
+                        url_clean,
                     )
                     last_status = 429
                     if attempt < max_retries:
@@ -1704,6 +1815,7 @@ class AvitoParser:
             * перезапуск браузера (новый fingerprint),
             * перезагрузка cookies в новый context,
             * [PATCH 3] чистка stale cookies (cssid/pow_*/_avisc),
+            * [PATCH A] warmup свежей сессии (главная → листинг),
             * прогрев enrich_rotation_wait_sec,
             * продолжение батча (до enrich_max_rotations раз);
           иначе — RateLimitedDuringEnrich;
@@ -1881,6 +1993,17 @@ class AvitoParser:
                                 # [PATCH 3] cookies.json содержит старые
                                 # cssid/pow_* — они невалидны для нового IP.
                                 await self._clear_stale_session_cookies()
+
+                                # [PATCH A] Даём браузеру получить свежие
+                                # session cookies с Avito для нового IP.
+                                warmed = await self._warmup_fresh_session()
+                                if not warmed:
+                                    log.warning(
+                                        "AvitoParser: warmup не получил "
+                                        "свежие session cookies — "
+                                        "продолжаю со старыми (риск 429/439)",
+                                    )
+
                                 restarted = True
                             except Exception:
                                 log.exception(
