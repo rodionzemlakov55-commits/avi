@@ -172,7 +172,7 @@ class AvitoParser:
             window=(1920, 1080),
             geoip=False,
             proxy=self.proxy_config(),
-            os="windows",
+            #os="windows",
             locale="ru-RU",
         )
 
