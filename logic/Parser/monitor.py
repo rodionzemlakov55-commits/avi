@@ -14,9 +14,19 @@ IP_ROTATE_URL и IP_ROTATE_API_TOKEN).
 Первый запуск (один раз за жизнь процесса) отправляет ADMIN_IDS
 одно тестовое объявление из первой ссылки — без записи в _seen
 и без create_notification.
+
+[PATCH 1] Карточки без published_at НЕ уходят навсегда в _seen.
+            Они попадают в _pending_no_date с TTL 30 мин и ретраятся
+            в следующих циклах, пока TTL не истечёт.
+[PATCH 4] _load_cookies логирует fingerprint сессионных cookies
+            (cssid/pow_solved/_avisc/srv_id) — видно, обновился ли
+            cookies.json.
+[PATCH 5] Backup-прокси используется и на FETCH_RESTRICTED, а не только
+            на FETCH_NETWORK_ERROR.
 """
 
 import asyncio
+import hashlib
 import inspect
 import os
 import random
@@ -60,7 +70,8 @@ log = get_logger(__name__)
 # в AvitoParser через ParserTimeouts. Значения согласованы:
 #   - LIST_GOTO 45 + SELECTOR 10 + WAIT 1.5 = 56.5 с < SCRAPE_TIMEOUT_MIN (75 с)
 #   - ITEM_GOTO 30 × (ITEM_MAX_RETRIES 1 + 1) = 60 с на карточку
-#   - ENRICH_BUDGET_SEC 480 с < PROCESS_TIMEOUT 600 с
+#   - ENRICH_MAX_PER_CYCLE 10 × 64 с ≈ 640 с < ENRICH_BUDGET_SEC 720 с
+#   - ENRICH_BUDGET_SEC 720 + LISTING 105 + overhead ≈ 900 с = PROCESS_TIMEOUT
 #
 # Менять только вместе с SCRAPE_TIMEOUT_MIN и PROCESS_TIMEOUT.
 
@@ -84,8 +95,9 @@ WARMUP_MAX = 30
 SCRAPE_TIMEOUT_MIN = max(int(MONITOR_SCRAPE_TIMEOUT_SEC), 75)
 SCRAPE_TIMEOUT_MAX = SCRAPE_TIMEOUT_MIN + 30
 
-# Внешний бюджет на весь поиск (включая enrich).
-PROCESS_TIMEOUT = 600
+# [PATCH 9] Внешний бюджет на весь поиск (включая enrich).
+# Было 600 — не хватало на 30 карточек, теперь 900 под 10 карточек.
+PROCESS_TIMEOUT = 900
 
 PROXY_POOL_LIMIT = 10
 PROXY_FALLBACK_ATTEMPTS = 1
@@ -93,8 +105,14 @@ PROXY_FALLBACK_ATTEMPTS = 1
 RATE_LIMIT_PAUSE_MIN = max(180, int(MONITOR_RATE_LIMIT_BACKOFF_SEC))
 RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 
-# Максимум карточек без published_at за цикл.
-ENRICH_MAX_PER_CYCLE = 30
+# [PATCH 9] Максимум карточек без published_at за цикл.
+# Было 30 при бюджете 480 с → 18-23 карточки сгорали навсегда.
+# Стало 10 при бюджете 720 с → укладываемся с запасом.
+ENRICH_MAX_PER_CYCLE = 10
+
+# [PATCH 1] TTL для карточек без даты. Пока не истёк — ретраим
+# в следующих циклах; после — переносим в _seen (сдаёмся).
+NO_DATE_TTL_SEC = 1800  # 30 мин
 
 # ============================================================
 # ТАЙМАУТЫ ENGINE.PY (передаются в ParserTimeouts)
@@ -111,7 +129,8 @@ ITEM_BACKOFF_JITTER_SEC = 1.5
 
 ENRICH_DELAY_SEC = (1.5, 3.0)
 ENRICH_MAX_RETRIES = 1
-ENRICH_BUDGET_SEC = 480.0
+# [PATCH 9] Было 480.0. 10 карточек × ~64 с ≈ 640 с — с запасом.
+ENRICH_BUDGET_SEC = 720.0
 ENRICH_MAX_CONSECUTIVE_DEAD = 3
 ENRICH_MAX_CONSECUTIVE_429 = 3
 ENRICH_PENALTY_STEP_SEC = 5.0
@@ -252,10 +271,61 @@ _stats = {
 _last_check: dict[int, datetime] = {}
 _seen: dict[int, "OrderedDict[str, None]"] = {}
 
+# [PATCH 1] Карточки без published_at: не в _seen, а в _pending_no_date.
+# Через NO_DATE_TTL_SEC они переезжают в _seen (сдаёмся).
+_pending_no_date: dict[int, dict[str, float]] = {}
+
 _sticky_proxy: str | None = None
 _restricted_count: int = 0
 
 _test_sent: bool = False
+
+
+# ============================================================
+# [PATCH 1] PENDING NO-DATE
+# ============================================================
+
+
+def _remember_no_date(search_id: int, item_id: str) -> None:
+    """Помечает карточку как «без даты» — НЕ добавляет в _seen."""
+    if not item_id:
+        return
+    pending = _pending_no_date.setdefault(search_id, {})
+    pending.setdefault(item_id, time.monotonic())
+
+
+def _clear_no_date(search_id: int, item_id: str) -> None:
+    """Снимает pending-метку (дата нашлась)."""
+    pending = _pending_no_date.get(search_id)
+    if pending:
+        pending.pop(item_id, None)
+
+
+def _expire_no_date(search_id: int) -> int:
+    """TTL истёк — переносим в _seen (больше не пробуем)."""
+    pending = _pending_no_date.get(search_id)
+    if not pending:
+        return 0
+
+    now = time.monotonic()
+    expired = [
+        item_id for item_id, ts in pending.items()
+        if now - ts > NO_DATE_TTL_SEC
+    ]
+
+    for item_id in expired:
+        _remember(search_id, item_id)
+        del pending[item_id]
+
+    if expired:
+        log.info(
+            "monitor: поиск %s — %d карточек без published_at "
+            "просрочены (>%ds) и добавлены в _seen",
+            search_id,
+            len(expired),
+            NO_DATE_TTL_SEC,
+        )
+    return len(expired)
 
 
 # ============================================================
@@ -433,6 +503,27 @@ def _is_protection_page(html: str | None) -> bool:
 
 
 # ============================================================
+# [PATCH 4] COOKIES FINGERPRINT
+# ============================================================
+
+
+def _cookies_fingerprint(cookies: list[dict]) -> str:
+    """Fingerprint сессионных cookies: cssid/pow_solved/_avisc/srv_id.
+
+    Если между загрузками fingerprint не меняется — cookies.json
+    устарел (Avito не перевыдал сессию). Видно в логе.
+    """
+    keys = ("cssid", "cssid_exp", "pow_solved", "_avisc", "srv_id")
+    parts = []
+    for c in cookies:
+        name = c.get("name")
+        if name in keys:
+            parts.append(f"{name}={c.get('value')}")
+    parts.sort()
+    return hashlib.md5("|".join(parts).encode()).hexdigest()[:10]
+
+
+# ============================================================
 # POSTGRESQL: ПОИСКИ И ПРОКСИ
 # ============================================================
 
@@ -490,11 +581,31 @@ async def _load_cookies(parser: AvitoParser) -> int:
             log.warning("monitor: cookies.json пуст или cookies не найдены")
             return 0
 
+        # [PATCH 4] fingerprint — видно, обновились ли сессионные cookies.
+        fingerprint = _cookies_fingerprint(cookies)
+        prev = getattr(parser, "_monitor_cookies_fingerprint", None)
+        try:
+            parser._monitor_cookies_fingerprint = fingerprint
+        except Exception:
+            pass
+
         result = apply_cookies_to_parser(parser, cookies)
         if inspect.isawaitable(result):
             await result
 
-        log.info("monitor: в Camoucat загружено cookies: %d", len(cookies))
+        if prev == fingerprint:
+            log.warning(
+                "monitor: в Camoucat загружено cookies: %d "
+                "(fingerprint=%s НЕ ИЗМЕНИЛСЯ — cookies.json устарел)",
+                len(cookies),
+                fingerprint,
+            )
+        else:
+            log.info(
+                "monitor: в Camoucat загружено cookies: %d (fingerprint=%s)",
+                len(cookies),
+                fingerprint,
+            )
         return len(cookies)
     except Exception:
         log.exception("monitor: ошибка загрузки cookies в Camoucat")
@@ -644,6 +755,7 @@ async def _fetch_items(
     return FETCH_OK, items
 
 
+# [PATCH 5] Backup-прокси используется и на FETCH_RESTRICTED.
 async def _fetch_with_one_backup(
     parser: AvitoParser,
     primary_proxy: str | None,
@@ -653,11 +765,15 @@ async def _fetch_with_one_backup(
 ) -> tuple[str, list[ParserItem] | None]:
     result, items = await _fetch_items(parser, url, search_id)
 
-    if result != FETCH_NETWORK_ERROR:
+    if result == FETCH_OK:
+        return result, items
+
+    # [PATCH 5] Резервная попытка — и на сетевой сбой, и на 429 листинга.
+    if result not in (FETCH_NETWORK_ERROR, FETCH_RESTRICTED):
         return result, items
 
     if PROXY_FALLBACK_ATTEMPTS != 1:
-        return FETCH_NETWORK_ERROR, None
+        return result, items
 
     backup_proxy = _get_backup_proxy(proxies, primary_proxy)
     if backup_proxy is None:
@@ -665,12 +781,14 @@ async def _fetch_with_one_backup(
             "monitor: поиск %s — другой прокси для резервной попытки не найден",
             search_id,
         )
-        return FETCH_NETWORK_ERROR, None
+        return result, items
 
     _stats["proxy_fallback_attempts"] += 1
     log.warning(
-        "monitor: поиск %s — одна резервная загрузка через следующий прокси из БД",
+        "monitor: поиск %s — одна резервная загрузка через следующий "
+        "прокси из БД (result=%s)",
         search_id,
+        result,
     )
 
     backup_parser: AvitoParser | None = None
@@ -685,14 +803,16 @@ async def _fetch_with_one_backup(
         if backup_result == FETCH_OK:
             _stats["proxy_fallback_success"] += 1
             log.info("monitor: поиск %s — резервная загрузка успешна", search_id)
+            return backup_result, backup_items
 
-        return backup_result, backup_items
+        # Возвращаем исходный результат — он информативнее.
+        return result, items
 
     except asyncio.CancelledError:
         raise
     except Exception:
         log.exception("monitor: поиск %s — резервная загрузка не удалась", search_id)
-        return FETCH_NETWORK_ERROR, None
+        return result, items
     finally:
         await _close_parser(backup_parser)
 
@@ -903,9 +1023,13 @@ async def _process_items(
 
         published_at = _date(item)
         if published_at is None:
-            _remember(search_id, item_id)
+            # [PATCH 1] НЕ в _seen — дадим шанс в следующем цикле.
+            _remember_no_date(search_id, item_id)
             skipped_no_date += 1
             continue
+
+        # [PATCH 1] Дата нашлась — снимаем pending-метку.
+        _clear_no_date(search_id, item_id)
 
         age_sec = (now - published_at).total_seconds()
         if age_sec < 0 or age_sec > MIN_AGE_SEC:
@@ -970,9 +1094,11 @@ async def _process_items(
         )
     if skipped_no_date:
         log.warning(
-            "monitor: поиск %s — пропущено без published_at: %d",
+            "monitor: поиск %s — пропущено без published_at: %d "
+            "(в pending до %ds)",
             search_id,
             skipped_no_date,
+            NO_DATE_TTL_SEC,
         )
 
     return all_ok
@@ -1013,6 +1139,9 @@ async def _process_search(
     if result != FETCH_OK or items is None:
         _stats["avito_errors"] += 1
         return result
+
+    # [PATCH 1] TTL-просроченные no-date → в _seen, чтобы не жечь enrich вечно.
+    _expire_no_date(search_id)
 
     candidates = _prefilter_items(search_id, items)
 
