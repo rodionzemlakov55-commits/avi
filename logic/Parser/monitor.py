@@ -21,6 +21,7 @@ import inspect
 import os
 import random
 import re
+import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
@@ -31,6 +32,7 @@ from aiogram import Bot
 
 from vendor.avito_monitor_bot.parser.engine import (
     AvitoParser,
+    ParserTimeouts,
     RateLimitedDuringEnrich,
 )
 from .cookies import load_cookies, apply_cookies_to_parser
@@ -54,29 +56,13 @@ log = get_logger(__name__)
 # НАСТРОЙКИ — значения тестового монитора
 # ============================================================
 #
-# ВАЖНО: согласование таймаутов с engine.py (Playwright).
+# ВАЖНО: таймауты и лимиты engine.py задаются здесь и передаются
+# в AvitoParser через ParserTimeouts. Значения согласованы:
+#   - LIST_GOTO 45 + SELECTOR 10 + WAIT 1.5 = 56.5 с < SCRAPE_TIMEOUT_MIN (75 с)
+#   - ITEM_GOTO 30 × (ITEM_MAX_RETRIES 1 + 1) = 60 с на карточку
+#   - ENRICH_BUDGET_SEC 480 с < PROCESS_TIMEOUT 600 с
 #
-# engine.py:
-#   - get_page_html (список):
-#       goto 45s + wait_for_selector 10s + wait_for_timeout 1.5s
-#       → максимум ~56.5s на одну загрузку списка
-#   - _fetch_published_at_from_item (карточка):
-#       timeout_ms=30s × max_retries=1 → максимум 60s на карточку
-#   - enrich_missing_dates:
-#       ENRICH_BUDGET_SEC = 480s
-#       MAX_CONSECUTIVE_DEAD = 3
-#       MAX_CONSECUTIVE_429 = 2
-#
-# monitor.py:
-#   - SCRAPE_TIMEOUT_MIN = max(..., 75s) → запас > 56.5s
-#   - PROCESS_TIMEOUT = 600s
-#     worst-case один поиск (backup-путь):
-#       45s (goto timeout, primary) + 45s (goto timeout, backup)
-#       + 480s (enrich) + telegram ≈ 583s < 600s
-#     типичный путь (без backup):
-#       56.5s (список) + 480s (enrich) + telegram ≈ 540s < 600s
-#
-# Значения ниже менять только вместе с engine.py.
+# Менять только вместе с SCRAPE_TIMEOUT_MIN и PROCESS_TIMEOUT.
 
 HEADLESS = True
 AVITO_TZ = ZoneInfo("Europe/Moscow")
@@ -95,29 +81,50 @@ WARMUP_MIN = 5
 WARMUP_MAX = 30
 
 # Camoucat-таймаут вокруг engine.get_page_html.
-# 75s > 56.5s (максимум Playwright внутри get_page_html) → внешний
-# wait_for не срабатывает раньше Playwright.
 SCRAPE_TIMEOUT_MIN = max(int(MONITOR_SCRAPE_TIMEOUT_SEC), 75)
 SCRAPE_TIMEOUT_MAX = SCRAPE_TIMEOUT_MIN + 30
 
 # Внешний бюджет на весь поиск (включая enrich).
-# Должен быть > 56.5 + 480 (см. расчёт выше).
 PROCESS_TIMEOUT = 600
 
 PROXY_POOL_LIMIT = 10
-PROXY_FALLBACK_ATTEMPTS = 1  # ровно одна резервная попытка при сетевом сбое
+PROXY_FALLBACK_ATTEMPTS = 1
 
 RATE_LIMIT_PAUSE_MIN = max(180, int(MONITOR_RATE_LIMIT_BACKOFF_SEC))
 RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 
-# Максимум карточек без published_at, для которых за один цикл
-# добирается дата со страницы объявления. Защита от PROCESS_TIMEOUT
-# и от 429 при большом количестве карточек.
-#
-# Внутри engine.enrich_missing_dates действует жёсткий бюджет
-# ENRICH_BUDGET_SEC = 480 с: при большом числе карточек добор
-# остановится раньше ENRICH_MAX_PER_CYCLE.
+# Максимум карточек без published_at за цикл.
 ENRICH_MAX_PER_CYCLE = 30
+
+# ============================================================
+# ТАЙМАУТЫ ENGINE.PY (передаются в ParserTimeouts)
+# ============================================================
+
+LIST_GOTO_TIMEOUT_MS = 45_000
+LIST_SELECTOR_TIMEOUT_MS = 10_000
+LIST_FALLBACK_WAIT_MS = 1_500
+
+ITEM_GOTO_TIMEOUT_MS = 30_000
+ITEM_MAX_RETRIES = 1
+ITEM_BASE_DELAY_SEC = 2.0
+ITEM_BACKOFF_JITTER_SEC = 1.5
+
+ENRICH_DELAY_SEC = (1.5, 3.0)
+ENRICH_MAX_RETRIES = 1
+ENRICH_BUDGET_SEC = 480.0
+ENRICH_MAX_CONSECUTIVE_DEAD = 3
+ENRICH_MAX_CONSECUTIVE_429 = 3
+ENRICH_PENALTY_STEP_SEC = 5.0
+ENRICH_PENALTY_CAP_SEC = 30.0
+ENRICH_PENALTY_DECAY_SEC = 1.0
+ENRICH_MAX_ROTATIONS = 3
+ENRICH_ROTATION_WAIT_SEC = 12.0
+
+# ============================================================
+# РОТАЦИЯ IP
+# ============================================================
+
+IP_ROTATE_COOLDOWN_SEC = 30.0
 
 FETCH_OK = "ok"
 FETCH_NETWORK_ERROR = "network_error"
@@ -128,19 +135,6 @@ FETCH_ERROR = "error"
 # ============================================================
 # TARGET CLOSED DETECTION
 # ============================================================
-#
-# Playwright/Camoucat при мёртвом page/context/browser бросает
-# TargetClosedError или generic Error с текстом
-# "Target page, context or browser has been closed".
-# Детектим оба варианта — иначе ошибка уйдёт в общую ветку
-# FETCH_ERROR и резервная попытка не запустится.
-#
-# ВАЖНО: TargetClosedError — это НЕ сетевая ошибка. Он обрабатывается
-# отдельно: как сигнал «браузер/page мёртв, нужен свежий».
-# В engine.get_page_html исключение сейчас перехватывается и
-# возвращается None → _fetch_items видит None → FETCH_NETWORK_ERROR →
-# одна резервная попытка с новым браузером. Этот детект — страховка
-# на случай, если исключение всё-таки пробьётся наружу.
 
 _TARGET_CLOSED_MARKERS = (
     "TargetClosed",
@@ -159,44 +153,47 @@ _TARGET_CLOSED_MESSAGE_MARKERS = (
 
 
 def _is_target_closed_error(exc: BaseException) -> bool:
-    """True, если исключение означает мёртвый page/context/browser."""
     name = type(exc).__name__
     if any(marker in name for marker in _TARGET_CLOSED_MARKERS):
         return True
     message = str(exc).lower()
-    return any(
-        marker in message
-        for marker in _TARGET_CLOSED_MESSAGE_MARKERS
-    )
+    return any(marker in message for marker in _TARGET_CLOSED_MESSAGE_MARKERS)
 
 
 # ============================================================
-# СМЕНА IP ПРИ 429 (mobileproxy.space, GET + proxy_key)
+# СМЕНА IP ПРИ 429
 # ============================================================
 
 _IP_ROTATE_URL = os.getenv("IP_ROTATE_URL", "").strip()
 _IP_ROTATE_API_TOKEN = os.getenv("IP_ROTATE_API_TOKEN", "").strip()
 _IP_ROTATE_TIMEOUT_SEC = 30
 
+_last_rotate_at: float = 0.0
 
-async def _rotate_ip_on_429(search_id: int | None = None) -> None:
-    """Меняет IP прокси через mobileproxy.space при получении HTTP 429.
 
-    Эндпоинт вызывается как:
-        GET {IP_ROTATE_URL}?proxy_key={IP_ROTATE_API_TOKEN}&format=json
+async def _rotate_ip_on_429(search_id: int | None = None) -> bool:
+    """Меняет IP через mobileproxy.space. Возвращает True при успехе.
 
-    Параметры берутся из переменных окружения:
-      - IP_ROTATE_URL        — https://changeip.mobileproxy.space/
-      - IP_ROTATE_API_TOKEN  — proxy_key из ЛК mobileproxy.space
-
-    При отсутствии любой из них — предупреждение в лог и пропуск.
+    Учитывает лимит 30 сек между вызовами (mobileproxy).
     """
+    global _last_rotate_at
+
     if not (_IP_ROTATE_URL and _IP_ROTATE_API_TOKEN):
         log.warning(
-            "monitor: 429 — IP_ROTATE_URL/IP_ROTATE_API_TOKEN не заданы "
-            "в окружении; смена IP пропущена",
+            "monitor: ротация IP — IP_ROTATE_URL/IP_ROTATE_API_TOKEN не заданы; пропуск",
         )
-        return
+        return False
+
+    now = time.monotonic()
+    if now - _last_rotate_at < IP_ROTATE_COOLDOWN_SEC:
+        log.info(
+            "monitor: ротация IP пропущена (прошло %.1f сек < %.0f)",
+            now - _last_rotate_at,
+            IP_ROTATE_COOLDOWN_SEC,
+        )
+        return False
+
+    _last_rotate_at = now
 
     params = {
         "proxy_key": _IP_ROTATE_API_TOKEN,
@@ -205,28 +202,42 @@ async def _rotate_ip_on_429(search_id: int | None = None) -> None:
 
     try:
         async with httpx.AsyncClient(timeout=_IP_ROTATE_TIMEOUT_SEC) as client:
-            response = await client.get(
-                _IP_ROTATE_URL,
-                params=params,
+            response = await client.get(_IP_ROTATE_URL, params=params)
+
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+
+        if data.get("status") == "OK":
+            log.info(
+                "monitor: IP изменён (search=%s) new_ip=%s rt=%s proxy_id=%s",
+                search_id,
+                data.get("new_ip"),
+                data.get("rt"),
+                data.get("proxy_id"),
             )
-        log.info(
-            "monitor: 429 — смена IP (search=%s) status=%s body=%s",
+            return True
+
+        log.error(
+            "monitor: ротация IP не удалась (search=%s) status=%s body=%s",
             search_id,
             response.status_code,
             response.text[:200],
         )
+        return False
+
     except asyncio.CancelledError:
         raise
     except Exception:
-        log.exception("monitor: 429 — ошибка вызова смены IP")
+        log.exception("monitor: ошибка вызова смены IP")
+        return False
 
 
 # ============================================================
 # СТАТИСТИКА И СОСТОЯНИЕ
 # ============================================================
 
-# capcha_* оставлены для совместимости с существующим otchet.py.
-# Никакой CAPTCHA solver не импортируется и не вызывается.
 _stats = {
     "avito_errors": 0,
     "capcha_attempts": 0,
@@ -241,11 +252,9 @@ _stats = {
 _last_check: dict[int, datetime] = {}
 _seen: dict[int, "OrderedDict[str, None]"] = {}
 
-# Состояние смены прокси по HTTP-ограничениям.
 _sticky_proxy: str | None = None
 _restricted_count: int = 0
 
-# Одно тестовое сообщение админу за жизнь процесса.
 _test_sent: bool = False
 
 
@@ -259,7 +268,6 @@ def _jitter(min_sec: float, max_sec: float) -> float:
 
 
 def _value(item: Any, *names: str, default: Any = None) -> Any:
-    """Читает поле из dict или объекта парсера."""
     for name in names:
         if isinstance(item, dict):
             value = item.get(name)
@@ -271,8 +279,6 @@ def _value(item: Any, *names: str, default: Any = None) -> Any:
 
 
 class ParserItem(dict):
-    """Словарь объявления с совместимостью доступа через атрибуты."""
-
     def __getattr__(self, name: str) -> Any:
         aliases = {
             "item_id": "id",
@@ -308,7 +314,6 @@ def _id(item: Any) -> str:
 
 
 def _parse_datetime(value: Any) -> datetime | None:
-    """Нормализует datetime, ISO-строку или Unix timestamp в UTC."""
     if isinstance(value, datetime):
         parsed = value
     elif isinstance(value, (int, float)):
@@ -339,30 +344,21 @@ def _parse_datetime(value: Any) -> datetime | None:
     else:
         return None
 
-    # Даты без timezone, полученные с Avito, трактуем как московские.
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=AVITO_TZ)
     return parsed.astimezone(timezone.utc)
 
 
 def _date(item: Any) -> datetime | None:
-    """Берёт published_at из AvitoParser; остальные поля — запасные."""
     value = _value(
         item,
-        "published_at",
-        "publishedAt",
-        "created_at",
-        "createdAt",
-        "publication_date",
-        "date_created",
-        "timestamp",
-        "date",
+        "published_at", "publishedAt", "created_at", "createdAt",
+        "publication_date", "date_created", "timestamp", "date",
     )
     return _parse_datetime(value)
 
 
 def _remember(search_id: int, item_id: str) -> None:
-    """FIFO-кэш виденных ID: вытесняется самый старый."""
     if not item_id:
         return
     ids = _seen.setdefault(search_id, OrderedDict())
@@ -373,7 +369,6 @@ def _remember(search_id: int, item_id: str) -> None:
 
 
 def _exception_status(exc: BaseException) -> int | None:
-    """Извлекает HTTP-статус из исключения и цепочки причин."""
     current: BaseException | None = exc
     visited: set[int] = set()
     while current is not None and id(current) not in visited:
@@ -395,7 +390,6 @@ def _is_restricted_status(status: int | None) -> bool:
 
 
 def _is_network_error(exc: BaseException) -> bool:
-    """Только сетевые/прокси ошибки; HTTP-ограничения сюда не входят."""
     if _is_restricted_status(_exception_status(exc)):
         return False
 
@@ -448,7 +442,6 @@ async def _active_searches() -> list[dict]:
 
 
 async def _get_proxy_pool() -> list[str | None]:
-    """Получает пул строковых proxy URL из PostgreSQL."""
     try:
         proxies = await porster.get_free_proxies(limit=PROXY_POOL_LIMIT)
     except Exception:
@@ -479,7 +472,6 @@ def _get_backup_proxy(
     proxies: list[str | None],
     primary_proxy: str | None,
 ) -> str | None:
-    """Возвращает следующий отличающийся прокси для одной сетевой попытки."""
     for proxy in proxies:
         if proxy and proxy != primary_proxy:
             return proxy
@@ -509,8 +501,35 @@ async def _load_cookies(parser: AvitoParser) -> int:
         return 0
 
 
+def _build_timeouts() -> ParserTimeouts:
+    return ParserTimeouts(
+        list_goto_timeout_ms=LIST_GOTO_TIMEOUT_MS,
+        list_selector_timeout_ms=LIST_SELECTOR_TIMEOUT_MS,
+        list_fallback_wait_ms=LIST_FALLBACK_WAIT_MS,
+        item_goto_timeout_ms=ITEM_GOTO_TIMEOUT_MS,
+        item_max_retries=ITEM_MAX_RETRIES,
+        item_base_delay_sec=ITEM_BASE_DELAY_SEC,
+        item_backoff_jitter_sec=ITEM_BACKOFF_JITTER_SEC,
+        enrich_delay_sec=ENRICH_DELAY_SEC,
+        enrich_max_retries=ENRICH_MAX_RETRIES,
+        enrich_budget_sec=ENRICH_BUDGET_SEC,
+        enrich_max_consecutive_dead=ENRICH_MAX_CONSECUTIVE_DEAD,
+        enrich_max_consecutive_429=ENRICH_MAX_CONSECUTIVE_429,
+        enrich_penalty_step_sec=ENRICH_PENALTY_STEP_SEC,
+        enrich_penalty_cap_sec=ENRICH_PENALTY_CAP_SEC,
+        enrich_penalty_decay_sec=ENRICH_PENALTY_DECAY_SEC,
+        enrich_max_rotations=ENRICH_MAX_ROTATIONS,
+        enrich_rotation_wait_sec=ENRICH_ROTATION_WAIT_SEC,
+    )
+
+
 async def _create_parser(proxy: str | None) -> AvitoParser:
-    parser = AvitoParser(proxy=proxy, headless=HEADLESS)
+    parser = AvitoParser(
+        proxy=proxy,
+        headless=HEADLESS,
+        timeouts=_build_timeouts(),
+        rotate_ip_callback=_rotate_ip_on_429,
+    )
     try:
         await parser.start()
         await _load_cookies(parser)
@@ -549,7 +568,6 @@ async def _fetch_items(
         timeout,
     )
 
-    # Статус предыдущей страницы не должен влиять на текущую.
     try:
         parser.last_status = None
     except Exception:
@@ -573,11 +591,6 @@ async def _fetch_items(
             log.warning("monitor: поиск %s — HTTP %s", search_id, status)
             return FETCH_RESTRICTED, None
 
-        # TargetClosedError — мёртвый браузер/page. Это НЕ сетевая ошибка,
-        # но лечится тем же способом: одна резервная попытка с новым
-        # браузером (новый AvitoParser в _fetch_with_one_backup).
-        # Отдельная ветка — чтобы не попасть в общий FETCH_ERROR и
-        # не потерять резервную попытку.
         if _is_target_closed_error(exc):
             log.warning(
                 "monitor: поиск %s — target closed (browser/page dead): %s",
@@ -608,12 +621,6 @@ async def _fetch_items(
         log.warning("monitor: поиск %s — получен HTTP %s", search_id, status)
         return FETCH_RESTRICTED, None
 
-    # engine.get_page_html перехватывает исключения (в том числе
-    # TargetClosedError) и возвращает None — здесь мы уже не можем
-    # отличить сбой от пустой страницы. Возвращаем FETCH_NETWORK_ERROR:
-    # это триггерит одну резервную попытку с новым браузером
-    # (новый AvitoParser), что и нужно для восстановления после
-    # мёртвого page/context/browser.
     if not html:
         log.warning("monitor: поиск %s — HTML не получен", search_id)
         return FETCH_NETWORK_ERROR, None
@@ -643,10 +650,8 @@ async def _fetch_with_one_backup(
     url: str,
     search_id: int,
 ) -> tuple[str, list[ParserItem] | None]:
-    """Основная загрузка и максимум один failover при сетевой ошибке."""
     result, items = await _fetch_items(parser, url, search_id)
 
-    # 403/429/439 не являются сетевым сбоем и не запускают смену IP.
     if result != FETCH_NETWORK_ERROR:
         return result, items
 
@@ -692,7 +697,7 @@ async def _fetch_with_one_backup(
 
 
 # ============================================================
-# ТЕСТОВОЕ ОБЪЯВЛЕНИЕ АДМИНУ (ОДИН РАЗ ЗА ЖИЗНЬ ПРОЦЕССА)
+# ТЕСТОВОЕ ОБЪЯВЛЕНИЕ АДМИНУ
 # ============================================================
 
 
@@ -701,13 +706,6 @@ async def _send_test_to_admin(
     parser: AvitoParser,
     searches: list[dict],
 ) -> bool:
-    """
-    Одна тестовая отправка: 1 объявление из 1 ссылки — всем ADMIN_IDS.
-
-    Не пишет в _seen и не вызывает create_notification: обычный цикл
-    потом независимо отправит это объявление пользователю.
-    Возвращает True при успехе хотя бы одному админу.
-    """
     if not ADMIN_IDS:
         log.warning("monitor: тест — ADMIN_IDS пуст, пропуск")
         return False
@@ -778,7 +776,7 @@ async def _send_test_to_admin(
 
 
 # ============================================================
-# ПРЕДФИЛЬТР КАРТОЧЕК ДО ДОБОРА ДАТЫ
+# ПРЕДФИЛЬТР КАРТОЧЕК
 # ============================================================
 
 
@@ -786,14 +784,6 @@ def _prefilter_items(
     search_id: int,
     items: list[ParserItem],
 ) -> list[ParserItem]:
-    """
-    Отсекает всё, что заведомо не будет отправлено, чтобы не гонять
-    enrich_missing_dates по уже виденному и по явно старому.
-
-    С датой и старше MIN_AGE_SEC / из будущего / <= checkpoint —
-    помечается seen и в кандидаты не попадает.
-    Без даты — остаётся кандидатом (возраст без даты не узнать).
-    """
     seen_ids = _seen.setdefault(search_id, OrderedDict())
     now = datetime.now(timezone.utc)
     checkpoint = _last_check.get(search_id)
@@ -839,19 +829,6 @@ async def _enrich_candidates(
     search_id: int,
     candidates: list[ParserItem],
 ) -> None:
-    """
-    Добирает published_at только для кандидатов без даты,
-    и не больше ENRICH_MAX_PER_CYCLE за цикл.
-
-    Внутри parser.enrich_missing_dates:
-    - карточка: 2 попытки × 30 с = 60 с максимум;
-    - общий бюджет ENRICH_BUDGET_SEC = 480 с;
-    - TargetClosedError → пересоздание page без ретраев на мёртвом
-      объекте; после MAX_CONSECUTIVE_DEAD (3) смертей батч прерывается;
-    - серия HTTP 429 (MAX_CONSECUTIVE_429 = 3) → RateLimitedDuringEnrich
-      пробрасывается наружу; _process_search вернёт FETCH_RESTRICTED,
-      а monitor_loop уйдёт в RATE_LIMIT_PAUSE.
-    """
     if not candidates:
         return
 
@@ -865,8 +842,7 @@ async def _enrich_candidates(
 
     if len(no_date) > ENRICH_MAX_PER_CYCLE:
         log.warning(
-            "monitor: поиск %s — карточек без даты %d, "
-            "добираю только первые %d",
+            "monitor: поиск %s — карточек без даты %d, добираю только первые %d",
             search_id,
             len(no_date),
             ENRICH_MAX_PER_CYCLE,
@@ -880,7 +856,7 @@ async def _enrich_candidates(
     )
 
     try:
-        await parser.enrich_missing_dates(no_date)
+        await parser.enrich_missing_dates(no_date, search_id=search_id)
     except asyncio.CancelledError:
         raise
     except RateLimitedDuringEnrich as exc:
@@ -890,7 +866,6 @@ async def _enrich_candidates(
             search_id,
             exc.status,
         )
-        # Пробрасываем наверх: _process_search вернёт FETCH_RESTRICTED.
         raise
     except Exception:
         log.exception(
@@ -927,7 +902,6 @@ async def _process_items(
 
         published_at = _date(item)
         if published_at is None:
-            # Не отправляем объявления, если возраст нельзя подтвердить.
             _remember(search_id, item_id)
             skipped_no_date += 1
             continue
@@ -938,8 +912,6 @@ async def _process_items(
             skipped_old += 1
             continue
 
-        # На первом запуске checkpoint отсутствует: применяется тот же
-        # жёсткий предел 1200 секунд. На следующих — проверяется новизна.
         if checkpoint is not None and published_at <= checkpoint:
             _remember(search_id, item_id)
             skipped_old += 1
@@ -962,7 +934,6 @@ async def _process_items(
             )
             continue
 
-        # Записываем уведомление после успешной отправки.
         try:
             await porster.create_notification(
                 search_id=search_id,
@@ -978,7 +949,6 @@ async def _process_items(
                 item_id,
             )
 
-        # Telegram уже отправил объявление — не дублируем его при следующем цикле.
         _remember(search_id, item_id)
         sent_count += 1
 
@@ -1043,17 +1013,13 @@ async def _process_search(
         _stats["avito_errors"] += 1
         return result
 
-    # 1. Предфильтр: сразу отсекаем seen и заведомо старое.
     candidates = _prefilter_items(search_id, items)
 
-    # 2. Добор даты только для кандидатов без published_at,
-    #    с ограничением ENRICH_MAX_PER_CYCLE и ENRICH_BUDGET_SEC (480 с).
     try:
         await _enrich_candidates(parser, search_id, candidates)
     except RateLimitedDuringEnrich as exc:
-        # enrich прерван из-за серии 429 — трактуем весь поиск
-        # как restricted, чтобы monitor_loop остановил цикл и ушёл
-        # в RATE_LIMIT_PAUSE.
+        # enrich уже пробовал ротацию внутри (через callback).
+        # Если дошли сюда — ротация не помогла или лимит ротаций исчерпан.
         _stats["rate_limit_events"] += 1
         _stats["avito_errors"] += 1
         log.warning(
@@ -1063,7 +1029,6 @@ async def _process_search(
         )
         return FETCH_RESTRICTED
 
-    # 3. Финальная фильтрация + отправка.
     await _process_items(bot, row, candidates)
     return FETCH_OK
 
@@ -1078,11 +1043,9 @@ async def monitor_loop(bot: Bot) -> None:
     log.info(
         "monitor: запущен на Camoucat | пауза между поисками=%d-%d сек | "
         "между циклами=%d-%d сек | scrape timeout=%d-%d сек | "
-        "пул прокси=%d | резервных попыток при сетевом сбое=%d | "
-        "возраст объявления не более %d сек | enrich max=%d | "
-        "process timeout=%d сек | CAPTCHA solver выключен | "
-        "смена IP при 429: url=%s proxy_key=%s | "
-        "ADMIN_IDS=%s",
+        "пул прокси=%d | резервных попыток=%d | "
+        "возраст <= %d сек | enrich max=%d | process timeout=%d сек | "
+        "смена IP при 429: url=%s proxy_key=%s | ADMIN_IDS=%s",
         SEARCH_PAUSE_MIN,
         SEARCH_PAUSE_MAX,
         CHECK_INTERVAL_MIN,
@@ -1132,7 +1095,6 @@ async def monitor_loop(bot: Bot) -> None:
                     "без прокси" if primary_proxy is None else "из пула БД",
                 )
 
-                # Тест админу — один раз за жизнь процесса.
                 if not _test_sent and ADMIN_IDS:
                     try:
                         if await _send_test_to_admin(bot, parser, searches):
@@ -1184,7 +1146,6 @@ async def monitor_loop(bot: Bot) -> None:
                                     "monitor: 2 ограничения подряд — меняю прокси "
                                     "на другой из БД",
                                 )
-                        # При 403/429/439 прекращаем текущий цикл запросов.
                         cycle_restricted = True
                         log.warning(
                             "monitor: HTTP 403/429/439 — прекращаю запросы в этом цикле",
@@ -1192,10 +1153,7 @@ async def monitor_loop(bot: Bot) -> None:
                         break
 
                     if index < len(searches) - 1:
-                        pause = _jitter(
-                            SEARCH_PAUSE_MIN,
-                            SEARCH_PAUSE_MAX,
-                        )
+                        pause = _jitter(SEARCH_PAUSE_MIN, SEARCH_PAUSE_MAX)
                         log.info(
                             "monitor: пауза %.1f сек перед следующим поиском",
                             pause,
@@ -1212,19 +1170,13 @@ async def monitor_loop(bot: Bot) -> None:
             await _close_parser(parser)
 
         if cycle_restricted:
-            sleep_between = _jitter(
-                RATE_LIMIT_PAUSE_MIN,
-                RATE_LIMIT_PAUSE_MAX,
-            )
+            sleep_between = _jitter(RATE_LIMIT_PAUSE_MIN, RATE_LIMIT_PAUSE_MAX)
             log.warning(
                 "monitor: пауза после HTTP-ограничения %.0f сек",
                 sleep_between,
             )
         else:
-            sleep_between = _jitter(
-                CHECK_INTERVAL_MIN,
-                CHECK_INTERVAL_MAX,
-            )
+            sleep_between = _jitter(CHECK_INTERVAL_MIN, CHECK_INTERVAL_MAX)
             log.info(
                 "monitor: пауза %.0f сек до следующего цикла",
                 sleep_between,
