@@ -86,7 +86,7 @@ class ParserTimeouts:
     enrich_penalty_cap_sec: float = 30.0
     enrich_penalty_decay_sec: float = 1.0
     enrich_max_rotations: int = 3
-    enrich_rotation_wait_sec: float = 12.0
+    enrich_rotation_wait_sec: float = 30.0
 
 
 class AvitoParser:
@@ -100,7 +100,8 @@ class AvitoParser:
     - загрузку cookies;
     - извлечение карточек объявлений;
     - извлечение даты публикации published_at;
-    - ротацию IP через callback (rotate_ip_callback) при 429.
+    - ротацию IP через callback (rotate_ip_callback) при 429;
+    - перезапуск браузера + перезагрузку cookies после ротации.
     """
 
     def __init__(
@@ -109,11 +110,13 @@ class AvitoParser:
         headless: bool = False,
         timeouts: ParserTimeouts | None = None,
         rotate_ip_callback: Callable[..., Any] | None = None,
+        reload_cookies_callback: Callable[..., Any] | None = None,
     ):
         self.proxy = proxy
         self.headless = headless
         self.timeouts = timeouts or ParserTimeouts()
         self.rotate_ip_callback = rotate_ip_callback
+        self.reload_cookies_callback = reload_cookies_callback
 
         self.browser_manager = None
         self.browser = None
@@ -172,7 +175,6 @@ class AvitoParser:
             window=(1920, 1080),
             geoip=False,
             proxy=self.proxy_config(),
-            #os="windows",
             locale="ru-RU",
         )
 
@@ -391,7 +393,7 @@ class AvitoParser:
             return None
 
     # ========================================================
-    # IP ROTATION
+    # IP ROTATION + COOKIES RELOAD
     # ========================================================
 
     async def _try_rotate_ip(self, search_id: int | None = None) -> bool:
@@ -411,6 +413,20 @@ class AvitoParser:
         except Exception:
             log.exception("AvitoParser: rotate_ip_callback failed")
             return False
+
+    async def _reload_cookies(self) -> int:
+        """Перезагружает cookies в текущий context через callback monitor'а."""
+        if self.reload_cookies_callback is None or self.context is None:
+            return 0
+
+        try:
+            result = self.reload_cookies_callback(self)
+            if inspect.isawaitable(result):
+                result = await result
+            return int(result or 0)
+        except Exception:
+            log.exception("AvitoParser: reload cookies failed")
+            return 0
 
     # ========================================================
     # GET PAGE HTML
@@ -1493,9 +1509,14 @@ class AvitoParser:
           context перезапускается браузер; после enrich_max_consecutive_dead
           подряд смертей enrich-батч прерывается;
         - серия 429: после enrich_max_consecutive_429 подряд —
-          пробуем ротацию IP через rotate_ip_callback; если успешно —
-          продолжаем батч (до enrich_max_rotations раз), иначе
-          пробрасываем RateLimitedDuringEnrich;
+          ротация IP через rotate_ip_callback; при успехе:
+            * перезапуск браузера (новый fingerprint),
+            * перезагрузка cookies в новый context,
+            * прогрев enrich_rotation_wait_sec,
+            * продолжение батча (до enrich_max_rotations раз);
+          иначе — RateLimitedDuringEnrich;
+        - consecutive_429 сбрасывается ТОЛЬКО при реальном успехе
+          (published_at получен), а не на timeout;
         - общий бюджет enrich_budget_sec < PROCESS_TIMEOUT.
         """
 
@@ -1645,15 +1666,48 @@ class AvitoParser:
                         if rotated:
                             rotations_done += 1
                             consecutive_429 = 0
+                            consecutive_dead = 0
                             penalty = 0.0
+
                             log.warning(
-                                "AvitoParser: IP rotated after %d consecutive 429 "
-                                "— waiting %.1fs and continuing (rotation %d/%d)",
+                                "AvitoParser: IP rotated after %d consecutive 429 — "
+                                "restarting browser (new fingerprint), "
+                                "reloading cookies, warming up %.1fs "
+                                "(rotation %d/%d)",
                                 MAX_CONSECUTIVE_429,
                                 t.enrich_rotation_wait_sec,
                                 rotations_done,
                                 t.enrich_max_rotations,
                             )
+
+                            # Новый fingerprint + свежие cookies.
+                            restarted = False
+                            try:
+                                await self.close()
+                                await self.start()
+                                await self._reload_cookies()
+                                restarted = True
+                            except Exception:
+                                log.exception(
+                                    "AvitoParser: restart after rotation failed"
+                                )
+
+                            if not restarted:
+                                log.error(
+                                    "AvitoParser: cannot restart after rotation "
+                                    "— aborting enrich batch",
+                                )
+                                raise RateLimitedDuringEnrich(status)
+
+                            page = await self._new_enrich_page()
+                            if page is None:
+                                log.error(
+                                    "AvitoParser: no page after restart "
+                                    "— aborting enrich batch",
+                                )
+                                raise RateLimitedDuringEnrich(status)
+
+                            # Прогрев нового IP/fingerprint/cookies.
                             await asyncio.sleep(t.enrich_rotation_wait_sec)
                             continue
 
@@ -1673,7 +1727,12 @@ class AvitoParser:
                         0.0,
                     )
                     consecutive_dead = 0
-                    consecutive_429 = 0
+
+                    # Сбрасываем consecutive_429 только при реальном успехе.
+                    # Timeout (status=None, published_at=None) счётчик НЕ обнуляет,
+                    # иначе чередование 429/timeout никогда не доводит до ротации.
+                    if published_at is not None:
+                        consecutive_429 = 0
 
                 if published_at:
                     item["published_at"] = (
