@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import random
 import re
 import unicodedata
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse, urljoin, unquote
 from zoneinfo import ZoneInfo
 
@@ -55,6 +57,38 @@ class RateLimitedDuringEnrich(RuntimeError):
         super().__init__(f"rate limited during enrich (HTTP {status})")
 
 
+@dataclass(frozen=True)
+class ParserTimeouts:
+    """Все таймауты и лимиты parser'а.
+
+    Задаются в monitor.py через ParserTimeouts и передаются
+    в AvitoParser. Менять только там.
+    """
+
+    # get_page_html (список)
+    list_goto_timeout_ms: int = 45_000
+    list_selector_timeout_ms: int = 10_000
+    list_fallback_wait_ms: int = 1_500
+
+    # _fetch_published_at_from_item (карточка)
+    item_goto_timeout_ms: int = 30_000
+    item_max_retries: int = 1
+    item_base_delay_sec: float = 2.0
+    item_backoff_jitter_sec: float = 1.5
+
+    # enrich_missing_dates (батч)
+    enrich_delay_sec: tuple[float, float] = (1.5, 3.0)
+    enrich_max_retries: int = 1
+    enrich_budget_sec: float = 480.0
+    enrich_max_consecutive_dead: int = 3
+    enrich_max_consecutive_429: int = 3
+    enrich_penalty_step_sec: float = 5.0
+    enrich_penalty_cap_sec: float = 30.0
+    enrich_penalty_decay_sec: float = 1.0
+    enrich_max_rotations: int = 3
+    enrich_rotation_wait_sec: float = 12.0
+
+
 class AvitoParser:
     """
     Автономный парсер Avito на Camoucat.
@@ -65,16 +99,21 @@ class AvitoParser:
     - постоянный browser context;
     - загрузку cookies;
     - извлечение карточек объявлений;
-    - извлечение даты публикации published_at.
+    - извлечение даты публикации published_at;
+    - ротацию IP через callback (rotate_ip_callback) при 429.
     """
 
     def __init__(
         self,
         proxy: str | None = None,
         headless: bool = False,
+        timeouts: ParserTimeouts | None = None,
+        rotate_ip_callback: Callable[..., Any] | None = None,
     ):
         self.proxy = proxy
         self.headless = headless
+        self.timeouts = timeouts or ParserTimeouts()
+        self.rotate_ip_callback = rotate_ip_callback
 
         self.browser_manager = None
         self.browser = None
@@ -352,6 +391,28 @@ class AvitoParser:
             return None
 
     # ========================================================
+    # IP ROTATION
+    # ========================================================
+
+    async def _try_rotate_ip(self, search_id: int | None = None) -> bool:
+        """Вызывает rotate_ip_callback (передан monitor'ом).
+
+        Возвращает True, если ротация прошла успешно.
+        Никогда не бросает наружу.
+        """
+        if self.rotate_ip_callback is None:
+            return False
+
+        try:
+            result = self.rotate_ip_callback(search_id=search_id)
+            if inspect.isawaitable(result):
+                result = await result
+            return bool(result)
+        except Exception:
+            log.exception("AvitoParser: rotate_ip_callback failed")
+            return False
+
+    # ========================================================
     # GET PAGE HTML
     # ========================================================
 
@@ -365,6 +426,7 @@ class AvitoParser:
 
         self.last_status = None
         page = await self.context.new_page()
+        t = self.timeouts
 
         try:
             await page.route(
@@ -374,14 +436,11 @@ class AvitoParser:
 
             clean_url = clear_avito_url(url)
 
-            # 45000 мс < минимального Camoucat-таймаута (75 с):
-            # 45 + 10 (wait_for_selector) + 1.5 (wait_for_timeout)
-            # = 56.5 с — Playwright гарантированно отваливается
-            # раньше внешнего wait_for.
+            # 45 + 10 + 1.5 = 56.5 с < SCRAPE_TIMEOUT_MIN (75 с).
             response = await page.goto(
                 clean_url,
                 wait_until="domcontentloaded",
-                timeout=45000,
+                timeout=t.list_goto_timeout_ms,
             )
 
             if response:
@@ -397,10 +456,12 @@ class AvitoParser:
                 try:
                     await page.wait_for_selector(
                         'div[data-marker="item"]',
-                        timeout=10000,
+                        timeout=t.list_selector_timeout_ms,
                     )
                 except Exception:
-                    await page.wait_for_timeout(1500)
+                    await page.wait_for_timeout(
+                        t.list_fallback_wait_ms
+                    )
 
             title = await page.title()
 
@@ -1232,9 +1293,9 @@ class AvitoParser:
         self,
         url: str | None,
         page=None,
-        timeout_ms: int = 30_000,
-        max_retries: int = 1,
-        base_delay: float = 2.0,
+        timeout_ms: int | None = None,
+        max_retries: int | None = None,
+        base_delay: float | None = None,
     ) -> tuple[datetime | None, int | None, bool]:
         """
         Загружает страницу объявления и пытается извлечь
@@ -1248,14 +1309,21 @@ class AvitoParser:
         Для TargetClosedError ретраи не делаются — сразу page_dead=True.
 
         429/403/439 → экспоненциальный бэкофф:
-            base_delay * 2**attempt + jitter(0..1.5s)
+            base_delay * 2**attempt + jitter(0..item_backoff_jitter_sec)
 
-        Тайминги согласованы с Camoucat:
-        - timeout_ms = 30 000, max_retries = 1 → ≤ 60 с на карточку.
+        Тайминги берутся из self.timeouts.
         """
 
         if not url or not self.context:
             return None, None, False
+
+        t = self.timeouts
+        if timeout_ms is None:
+            timeout_ms = t.item_goto_timeout_ms
+        if max_retries is None:
+            max_retries = t.item_max_retries
+        if base_delay is None:
+            base_delay = t.item_base_delay_sec
 
         own_page = page is None
 
@@ -1312,7 +1380,7 @@ class AvitoParser:
                     if attempt < max_retries:
                         delay = (
                             base_delay * (2 ** attempt)
-                            + random.uniform(0, 1.5)
+                            + random.uniform(0, t.item_backoff_jitter_sec)
                         )
                         await asyncio.sleep(delay)
                         continue
@@ -1323,7 +1391,7 @@ class AvitoParser:
                     if attempt < max_retries:
                         delay = (
                             base_delay * (2 ** attempt)
-                            + random.uniform(0, 1.5)
+                            + random.uniform(0, t.item_backoff_jitter_sec)
                         )
                         log.warning(
                             "AvitoParser: HTTP %s — backoff %.1fs "
@@ -1409,8 +1477,9 @@ class AvitoParser:
     async def enrich_missing_dates(
         self,
         items: list[dict],
-        delay: tuple[float, float] = (1.5, 3.0),
-        max_retries: int = 1,
+        delay: tuple[float, float] | None = None,
+        max_retries: int | None = None,
+        search_id: int | None = None,
     ) -> None:
         """
         Добирает published_at со страницы объявления для карточек,
@@ -1419,16 +1488,15 @@ class AvitoParser:
         - одна вкладка на весь прогон;
         - 429/403/439 → экспоненциальный бэкофф внутри фетчера;
         - адаптивная задержка: при rate-limit penalty растёт
-          (потолок +30s), при нормальных ответах медленно спадает;
+          (потолок enrich_penalty_cap_sec), при нормальных ответах спадает;
         - TargetClosedError → page пересоздаётся, при мёртвом
-          context перезапускается браузер; после MAX_CONSECUTIVE_DEAD
+          context перезапускается браузер; после enrich_max_consecutive_dead
           подряд смертей enrich-батч прерывается;
-        - 429-серия: после MAX_CONSECUTIVE_429 подряд ограничений
-          enrich-батч прерывается и пробрасывает
-          RateLimitedDuringEnrich — monitor выставляет
-          cycle_restricted=True и уходит в RATE_LIMIT_PAUSE;
-        - общий бюджет ENRICH_BUDGET_SEC (480 с) < PROCESS_TIMEOUT
-          (600 с): enrich гарантированно укладывается в бюджет поиска.
+        - серия 429: после enrich_max_consecutive_429 подряд —
+          пробуем ротацию IP через rotate_ip_callback; если успешно —
+          продолжаем батч (до enrich_max_rotations раз), иначе
+          пробрасываем RateLimitedDuringEnrich;
+        - общий бюджет enrich_budget_sec < PROCESS_TIMEOUT.
         """
 
         if not items:
@@ -1437,20 +1505,23 @@ class AvitoParser:
         if not self.context:
             await self.start()
 
+        t = self.timeouts
+        if delay is None:
+            delay = t.enrich_delay_sec
+        if max_retries is None:
+            max_retries = t.enrich_max_retries
+
         base_low, base_high = delay
         penalty = 0.0
 
-        MAX_CONSECUTIVE_DEAD = 3
+        MAX_CONSECUTIVE_DEAD = t.enrich_max_consecutive_dead
         consecutive_dead = 0
 
-        # Circuit breaker для 429: после N подряд ограничений —
-        # прекращаем enrich-батч, чтобы не добивать IP.
-        MAX_CONSECUTIVE_429 = 3
+        MAX_CONSECUTIVE_429 = t.enrich_max_consecutive_429
         consecutive_429 = 0
+        rotations_done = 0
 
-        # Бюджет enrich: 480 с < PROCESS_TIMEOUT (600 с).
-        # Запас: загрузка списка ≤ 56.5 с + служебные паузы.
-        ENRICH_BUDGET_SEC = 480.0
+        ENRICH_BUDGET_SEC = t.enrich_budget_sec
         enrich_started = asyncio.get_event_loop().time()
         processed = 0
 
@@ -1543,16 +1614,19 @@ class AvitoParser:
                                 item["published_at"] = (
                                     published_at.isoformat()
                                 )
+                                processed += 1
                             await asyncio.sleep(
                                 random.uniform(base_low, base_high),
                             )
-                            processed += 1
                     continue
 
                 # Обычный путь.
                 if status in (403, 429, 439):
                     consecutive_429 += 1
-                    penalty = min(penalty + 5.0, 30.0)
+                    penalty = min(
+                        penalty + t.enrich_penalty_step_sec,
+                        t.enrich_penalty_cap_sec,
+                    )
                     log.warning(
                         "AvitoParser: rate limit (HTTP %s) — "
                         "увеличиваю задержку до +%.1fs "
@@ -1564,6 +1638,25 @@ class AvitoParser:
                     )
 
                     if consecutive_429 >= MAX_CONSECUTIVE_429:
+                        rotated = False
+                        if rotations_done < t.enrich_max_rotations:
+                            rotated = await self._try_rotate_ip(search_id)
+
+                        if rotated:
+                            rotations_done += 1
+                            consecutive_429 = 0
+                            penalty = 0.0
+                            log.warning(
+                                "AvitoParser: IP rotated after %d consecutive 429 "
+                                "— waiting %.1fs and continuing (rotation %d/%d)",
+                                MAX_CONSECUTIVE_429,
+                                t.enrich_rotation_wait_sec,
+                                rotations_done,
+                                t.enrich_max_rotations,
+                            )
+                            await asyncio.sleep(t.enrich_rotation_wait_sec)
+                            continue
+
                         log.error(
                             "AvitoParser: %d consecutive HTTP %s — "
                             "aborting enrich batch (processed=%d/%d)",
@@ -1572,12 +1665,13 @@ class AvitoParser:
                             processed,
                             len(items),
                         )
-                        # Пробрасываем наружу: monitor должен выставить
-                        # cycle_restricted=True и уйти в RATE_LIMIT_PAUSE.
                         raise RateLimitedDuringEnrich(status)
 
                 else:
-                    penalty = max(penalty - 1.0, 0.0)
+                    penalty = max(
+                        penalty - t.enrich_penalty_decay_sec,
+                        0.0,
+                    )
                     consecutive_dead = 0
                     consecutive_429 = 0
 
@@ -1585,12 +1679,12 @@ class AvitoParser:
                     item["published_at"] = (
                         published_at.isoformat()
                     )
+                    processed += 1
 
                 await asyncio.sleep(
                     random.uniform(base_low, base_high)
                     + penalty
                 )
-                processed += 1
 
         finally:
             if page is not None:
