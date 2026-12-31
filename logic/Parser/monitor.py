@@ -110,7 +110,7 @@ RATE_LIMIT_PAUSE_MIN = max(180, int(MONITOR_RATE_LIMIT_BACKOFF_SEC))
 RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 
 # [PATCH 9] Максимум карточек без published_at за цикл.
-ENRICH_MAX_PER_CYCLE = 10
+ENRICH_MAX_PER_CYCLE = 30
 
 # [PATCH 1] TTL для карточек без даты.
 NO_DATE_TTL_SEC = 1800  # 30 мин
