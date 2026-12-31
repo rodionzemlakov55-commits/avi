@@ -193,8 +193,36 @@ class AvitoParser:
     # ========================================================
 
     async def start(self) -> None:
-        if self.browser and self.context:
+        # [PATCH START] Проверяем, что context не просто существует,
+        # а ещё и жив. Раньше `if self.browser and self.context: return`
+        # пропускал старт при уже закрытом context → дальше new_page()
+        # падал TargetClosedError.
+        context_alive = False
+        if self.context is not None:
+            try:
+                context_alive = not self.context.is_closed()
+            except Exception:
+                context_alive = False
+
+        if self.browser and self.context and context_alive:
             return
+
+        # Что-то из browser/context/manager осталось от упавшего
+        # предыдущего запуска — чистим, иначе новый контекст
+        # будет работать со старым "мусором".
+        if (
+            self.context is not None
+            or self.browser is not None
+            or self.browser_manager is not None
+        ):
+            log.warning(
+                "AvitoParser: start() — незакрытое состояние "
+                "(context=%s browser=%s manager=%s), закрываю",
+                bool(self.context),
+                bool(self.browser),
+                bool(self.browser_manager),
+            )
+            await self.close()
 
         log.info("AvitoParser: запускаю Camoucat")
 
@@ -584,6 +612,57 @@ class AvitoParser:
             )
             return None
 
+    # ========================================================
+    # [PATCH ENSURE LIVE PAGE]
+    # ========================================================
+
+    async def _ensure_live_page(self):
+        """Возвращает новую page в живом context.
+
+        Если context отсутствует/закрыт или new_page падает
+        TargetClosedError — перезапускает браузер, перезагружает
+        cookies и пробует ещё раз. Возвращает None, если не вышло.
+        """
+        async def _try_new_page():
+            if self.context is None:
+                await self.start()
+            else:
+                try:
+                    closed = self.context.is_closed()
+                except Exception:
+                    closed = True
+                if closed:
+                    log.warning(
+                        "AvitoParser: context closed перед new_page — "
+                        "перезапускаю браузер",
+                    )
+                    await self.close()
+                    await self.start()
+
+            if self.context is None:
+                raise RuntimeError("context is None after start()")
+            return await self.context.new_page()
+
+        try:
+            return await _try_new_page()
+        except Exception as exc:
+            if not self._is_target_closed_error(exc):
+                raise
+            log.warning(
+                "AvitoParser: new_page failed target closed — "
+                "перезапускаю браузер и повторяю",
+            )
+            await self.close()
+            await self.start()
+            await self._reload_cookies()
+            try:
+                return await self.context.new_page()
+            except Exception:
+                log.exception(
+                    "AvitoParser: new_page failed even after restart",
+                )
+                return None
+
     # [PATCH 2] После рестарта браузера context пустой — грузим cookies.
     async def _recreate_page_or_browser(self):
         """
@@ -591,7 +670,18 @@ class AvitoParser:
         Если context мёртв — закрывает и перезапускает браузер
         и перезагружает cookies (иначе Avito отвечает 429).
         """
+        # [PATCH RECREATE] Проверяем, что context не просто не None,
+        # а ещё и не закрыт. Раньше `_new_enrich_page()` возвращал
+        # None, после чего мы всё равно шли на restart — теперь
+        # корректно определяем "context dead" до попытки new_page.
+        context_alive = False
         if self.context is not None:
+            try:
+                context_alive = not self.context.is_closed()
+            except Exception:
+                context_alive = False
+
+        if context_alive:
             page = await self._new_enrich_page()
             if page is not None:
                 return page
@@ -681,18 +771,25 @@ class AvitoParser:
     # ========================================================
 
     # [PATCH 6] 1 ретрай на 429 листинга с backoff 3-5 с.
+    # [PATCH GET_PAGE_HTML] Используем _ensure_live_page: если
+    # context мёртв или new_page падает TargetClosedError — браузер
+    # перезапускается, cookies перезагружаются, new_page повторяется.
     async def get_page_html(
         self,
         url: str,
         max_429_retries: int = 1,
     ) -> str | None:
 
-        if not self.context:
-            await self.start()
-
         self.last_status = None
-        page = await self.context.new_page()
         t = self.timeouts
+
+        page = await self._ensure_live_page()
+        if page is None:
+            log.error(
+                "AvitoParser: get_page_html — cannot create live page | %s",
+                url,
+            )
+            return None
 
         try:
             await page.route(
