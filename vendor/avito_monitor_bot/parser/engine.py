@@ -90,7 +90,7 @@ class ParserTimeouts:
     """
 
     # get_page_html (список)
-    list_goto_timeout_ms: int = 45_000
+    list_goto_timeout_ms: int = 90_000
     list_selector_timeout_ms: int = 10_000
     list_fallback_wait_ms: int = 1_500
 
@@ -636,6 +636,16 @@ class AvitoParser:
         )
 
     @staticmethod
+    def _is_navigation_timeout_error(exc: BaseException) -> bool:
+        """True только для таймаута Playwright именно на Page.goto."""
+        message = str(exc).lower()
+        return (
+            "page.goto" in message
+            and "timeout" in message
+            and ("exceeded" in message or "timed out" in message)
+        )
+
+    @staticmethod
     def _is_page_alive(page) -> bool:
         if page is None:
             return False
@@ -913,6 +923,25 @@ class AvitoParser:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                # Таймаут навигации — не признак мёртвого браузера.
+                # Закрываем только зависшую page в finally, создаём новую
+                # и повторяем goto один раз после короткой паузы.
+                if (
+                    recovery_attempt == 0
+                    and self._is_navigation_timeout_error(exc)
+                ):
+                    delay = 4.0 + random.uniform(0.0, 2.0)
+                    log.warning(
+                        "AvitoParser: Page.goto превысил таймаут %d мс; "
+                        "повторяю загрузку на новой page через %.1f сек | %s",
+                        t.list_goto_timeout_ms,
+                        delay,
+                        clean_url,
+                    )
+                    self.last_status = None
+                    await asyncio.sleep(delay)
+                    continue
+
                 if recovery_attempt == 0 and self._is_target_closed_error(exc):
                     log.warning(
                         "AvitoParser: TargetClosed при загрузке списка — "
@@ -925,10 +954,19 @@ class AvitoParser:
                         "get_page_html TargetClosed", reload_cookies=True
                     ):
                         continue
-                log.exception(
-                    "AvitoParser: ошибка загрузки страницы %s",
-                    clean_url,
-                )
+
+                if self._is_navigation_timeout_error(exc):
+                    log.warning(
+                        "AvitoParser: повторная загрузка списка тоже не уложилась "
+                        "в таймаут %d мс; страница пропущена до следующего цикла | %s",
+                        t.list_goto_timeout_ms,
+                        clean_url,
+                    )
+                else:
+                    log.exception(
+                        "AvitoParser: ошибка загрузки страницы %s",
+                        clean_url,
+                    )
                 return None
             finally:
                 try:
