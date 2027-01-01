@@ -12,12 +12,22 @@ HTTP 403/429/439 обрабатываются как ограничения до
 IP_ROTATE_URL и IP_ROTATE_API_TOKEN).
 
 Первый запуск (один раз за жизнь процесса) отправляет ADMIN_IDS
-одно тестовое объявление из первой ссылки — без записи в _seen
+одно тестовое объявление из первой ссылки — без записи в БД
 и без create_notification.
 
-[PATCH 1] Карточки без published_at НЕ уходят навсегда в _seen.
-            Они попадают в _pending_no_date с TTL 30 мин и ретраятся
-            в следующих циклах, пока TTL не истечёт.
+[PATCH 1 — ИЗМЕНЕНО] Вся память «что уже видели» — в PostgreSQL
+    (таблица notifications + searches.baseline_at). In-memory
+    _seen / _last_check / _pending_no_date удалены.
+    Baseline = первый обход search_id (baseline_at IS NULL):
+      → все item_ids пишутся в notifications (пустые title/price/url)
+        через mark_baseline(), НИЧЕГО НЕ ОТПРАВЛЯЕТСЯ.
+    Delta = baseline_at IS NOT NULL:
+      → filter_new_candidates() отсекает всё, что уже в notifications;
+      → кандидаты идут в enrich (1 раз, не упорно) и отправку.
+    Карточки без published_at: enrich 1 раз, потом отправка как новое
+    (в БД нет → отправить; есть → skip).
+    Порядок отправки: create_notification (reserve) → send_new_item.
+    Дублей в Telegram нет; потери возможны только при падении send.
 [PATCH 4] _load_cookies логирует fingerprint сессионных cookies
             (cssid/pow_solved/_avisc/srv_id) — видно, обновился ли
             cookies.json.
@@ -26,32 +36,17 @@ IP_ROTATE_URL и IP_ROTATE_API_TOKEN).
 [PATCH 10] При HTTP 429 после успешной ротации IP выполняется
             refresh сессии (перезапуск браузера, перезагрузка cookies,
             чистка stale-cookies, warmup) и один ретрай get_page_html.
-[PATCH 11] _refresh_session_after_rotation возвращает False, если
-            _warmup_fresh_session не получил свежие session cookies.
-[PATCH 12] _parser_alive() + пересоздание parser в monitor_loop
-            между поисками. Раньше один мёртвый parser использовался
-            до конца цикла, и каждый следующий поиск падал
-            TargetClosedError.
-[PATCH 13] После успешной ротации IP + refresh сессии:
-            (а) свежие cookies из браузерного context сохраняются в
-                cookies.json, чтобы следующий _load_cookies не грузил
-                старьё и 429 не возвращался после пересоздания parser;
-            (б) выдерживается пауза 30 сек перед ретраем get_page_html,
-                чтобы новый IP и свежая сессия «устоялись» на стороне
-                Avito.
-            Восстановление ограничено таймаутами браузера, cookies и warmup;
-            общий PROCESS_TIMEOUT оставляет запас на повтор загрузки и enrich.
+            Раньше ротация срабатывала, но ретрая не было — цикл
+            останавливался с паузой ~11 минут, хотя IP уже был свежий.
 """
 
 import asyncio
 import hashlib
 import inspect
-import json
 import os
 import random
 import re
 import time
-from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -64,7 +59,6 @@ from vendor.avito_monitor_bot.parser.engine import (
     ParserTimeouts,
     RateLimitedDuringEnrich,
 )
-from . import cookies as _cookies_mod
 from .cookies import load_cookies, apply_cookies_to_parser
 from logic.Tg.usersparser import send_new_item
 from system.Bd import oberkared, porster
@@ -75,7 +69,6 @@ from system.conf.CONFIG import (
     MONITOR_RATE_LIMIT_BACKOFF_SEC,
     MONITOR_SCRAPE_TIMEOUT_SEC,
     MONITOR_SEARCH_PAUSE_SEC,
-    MONITOR_SEEN_LIMIT,
 )
 
 
@@ -88,21 +81,18 @@ log = get_logger(__name__)
 #
 # ВАЖНО: таймауты и лимиты engine.py задаются здесь и передаются
 # в AvitoParser через ParserTimeouts. Значения согласованы:
-#   - LIST_GOTO 60 + SELECTOR 15 + WAIT 2 = 77 с
-#   - ITEM_GOTO 45 × (ITEM_MAX_RETRIES 1 + 1) = до 90 с на карточку
-#   - ENRICH_MAX_PER_CYCLE 10 ограничен ENRICH_BUDGET_SEC = 720 с
-#   - PROCESS_TIMEOUT = 1900 с оставляет запас на listing, recovery и enrich
+#   - LIST_GOTO 45 + SELECTOR 10 + WAIT 1.5 = 56.5 с < SCRAPE_TIMEOUT_MIN (75 с)
+#   - ITEM_GOTO 30 × (ITEM_MAX_RETRIES 1 + 1) = 60 с на карточку
+#   - ENRICH_MAX_PER_CYCLE 10 × 64 с ≈ 640 с < ENRICH_BUDGET_SEC 720 с
+#   - ENRICH_BUDGET_SEC 720 + LISTING 105 + overhead ≈ 900 с = PROCESS_TIMEOUT
 #
-# [PATCH 13] Ротация + refresh + пауза 30с + ретрай входят в общий
-# PROCESS_TIMEOUT; каждый этап восстановления дополнительно ограничен
-# отдельным таймаутом, чтобы зависший Camoucat не держал цикл бесконечно.
+# Менять только вместе с SCRAPE_TIMEOUT_MIN и PROCESS_TIMEOUT.
 
 HEADLESS = True
 AVITO_TZ = ZoneInfo("Europe/Moscow")
 
-# Окно новизны: принимаем объявления не старше 30 минут.
-MIN_AGE_SEC = 1800
-SEEN_LIMIT = max(1, int(MONITOR_SEEN_LIMIT))
+# Жёсткое правило: всегда 20 минут, без расширения age_window.
+MIN_AGE_SEC = 1200
 
 SEARCH_PAUSE_MIN = max(int(MONITOR_SEARCH_PAUSE_SEC), 105)
 SEARCH_PAUSE_MAX = SEARCH_PAUSE_MIN + 90
@@ -114,11 +104,11 @@ WARMUP_MIN = 5
 WARMUP_MAX = 30
 
 # Camoucat-таймаут вокруг engine.get_page_html.
-SCRAPE_TIMEOUT_MIN = max(int(MONITOR_SCRAPE_TIMEOUT_SEC), 220)
+SCRAPE_TIMEOUT_MIN = max(int(MONITOR_SCRAPE_TIMEOUT_SEC), 75)
 SCRAPE_TIMEOUT_MAX = SCRAPE_TIMEOUT_MIN + 30
 
 # [PATCH 9] Внешний бюджет на весь поиск (включая enrich).
-PROCESS_TIMEOUT = 1900
+PROCESS_TIMEOUT = 900
 
 PROXY_POOL_LIMIT = 10
 PROXY_FALLBACK_ATTEMPTS = 1
@@ -129,27 +119,15 @@ RATE_LIMIT_PAUSE_MAX = RATE_LIMIT_PAUSE_MIN + 120
 # [PATCH 9] Максимум карточек без published_at за цикл.
 ENRICH_MAX_PER_CYCLE = 10
 
-# [PATCH 1] TTL для карточек без даты.
-NO_DATE_TTL_SEC = 1800  # 30 мин
-
 # ============================================================
 # ТАЙМАУТЫ ENGINE.PY (передаются в ParserTimeouts)
 # ============================================================
 
-# Увеличены только таймауты загрузки/восстановления браузера и страниц.
-BROWSER_START_TIMEOUT_SEC = 60.0
-CONTEXT_CREATE_TIMEOUT_SEC = 25.0
-PAGE_CREATE_TIMEOUT_SEC = 20.0
-PAGE_ROUTE_TIMEOUT_SEC = 10.0
-BROWSER_CLOSE_TIMEOUT_SEC = 15.0
-COOKIE_RELOAD_TIMEOUT_SEC = 30.0
-SESSION_WARMUP_TIMEOUT_SEC = 150.0
+LIST_GOTO_TIMEOUT_MS = 45_000
+LIST_SELECTOR_TIMEOUT_MS = 10_000
+LIST_FALLBACK_WAIT_MS = 1_500
 
-LIST_GOTO_TIMEOUT_MS = 60_000
-LIST_SELECTOR_TIMEOUT_MS = 15_000
-LIST_FALLBACK_WAIT_MS = 2_000
-
-ITEM_GOTO_TIMEOUT_MS = 45_000
+ITEM_GOTO_TIMEOUT_MS = 30_000
 ITEM_MAX_RETRIES = 1
 ITEM_BASE_DELAY_SEC = 2.0
 ITEM_BACKOFF_JITTER_SEC = 1.5
@@ -170,11 +148,6 @@ ENRICH_ROTATION_WAIT_SEC = 30.0
 # ============================================================
 
 IP_ROTATE_COOLDOWN_SEC = 30.0
-
-# [PATCH 13] Пауза после ротации IP + refresh сессии перед ретраем.
-# Новый IP + свежие session cookies должны «устояться» на стороне Avito,
-# иначе ретрай снова получит 429/439.
-ROTATION_WAIT_BEFORE_RETRY_SEC = 30.0
 
 FETCH_OK = "ok"
 FETCH_NETWORK_ERROR = "network_error"
@@ -299,63 +272,15 @@ _stats = {
     "rate_limit_events": 0,
 }
 
-_last_check: dict[int, datetime] = {}
-_seen: dict[int, "OrderedDict[str, None]"] = {}
-
-# [PATCH 1] Карточки без published_at: не в _seen, а в _pending_no_date.
-_pending_no_date: dict[int, dict[str, float]] = {}
+# [PATCH 1] Вся память «seen» перенесена в PostgreSQL:
+#   - notifications         — «уже обработано» (baseline + sent)
+#   - searches.baseline_at  — флаг «baseline уже был»
+# In-memory состояние удалено. Здесь только счётчики и sticky-состояние.
 
 _sticky_proxy: str | None = None
 _restricted_count: int = 0
 
 _test_sent: bool = False
-
-
-# ============================================================
-# [PATCH 1] PENDING NO-DATE
-# ============================================================
-
-
-def _remember_no_date(search_id: int, item_id: str) -> None:
-    """Помечает карточку как «без даты» — НЕ добавляет в _seen."""
-    if not item_id:
-        return
-    pending = _pending_no_date.setdefault(search_id, {})
-    pending.setdefault(item_id, time.monotonic())
-
-
-def _clear_no_date(search_id: int, item_id: str) -> None:
-    """Снимает pending-метку (дата нашлась)."""
-    pending = _pending_no_date.get(search_id)
-    if pending:
-        pending.pop(item_id, None)
-
-
-def _expire_no_date(search_id: int) -> int:
-    """TTL истёк — переносим в _seen (больше не пробуем)."""
-    pending = _pending_no_date.get(search_id)
-    if not pending:
-        return 0
-
-    now = time.monotonic()
-    expired = [
-        item_id for item_id, ts in pending.items()
-        if now - ts > NO_DATE_TTL_SEC
-    ]
-
-    for item_id in expired:
-        _remember(search_id, item_id)
-        del pending[item_id]
-
-    if expired:
-        log.info(
-            "monitor: поиск %s — %d карточек без published_at "
-            "просрочены (>%ds) и добавлены в _seen",
-            search_id,
-            len(expired),
-            NO_DATE_TTL_SEC,
-        )
-    return len(expired)
 
 
 # ============================================================
@@ -458,16 +383,6 @@ def _date(item: Any) -> datetime | None:
     return _parse_datetime(value)
 
 
-def _remember(search_id: int, item_id: str) -> None:
-    if not item_id:
-        return
-    ids = _seen.setdefault(search_id, OrderedDict())
-    ids[item_id] = None
-    ids.move_to_end(item_id)
-    while len(ids) > SEEN_LIMIT:
-        ids.popitem(last=False)
-
-
 def _exception_status(exc: BaseException) -> int | None:
     current: BaseException | None = exc
     visited: set[int] = set()
@@ -550,208 +465,6 @@ def _cookies_fingerprint(cookies: list[dict]) -> str:
 
 
 # ============================================================
-# [PATCH 13] COOKIES PERSISTENCE (save fresh cookies to disk)
-# ============================================================
-
-
-_COOKIES_PATH_ATTRS = (
-    "COOKIES_PATH",
-    "COOKIES_FILE",
-    "COOKIES_FILE_PATH",
-    "COOKIES_JSON",
-    "COOKIES_JSON_PATH",
-    "COOKIE_FILE",
-    "COOKIE_PATH",
-    "PATH",
-)
-
-
-def _resolve_cookies_path() -> str | None:
-    """Найти путь cookies.json из модуля .cookies.
-
-    Порядок:
-      1) module-level константы (COOKIES_PATH / COOKIES_FILE / PATH / ...);
-      2) глобалы функции load_cookies (там же лежит константа);
-      3) closure load_cookies — если путь замкнут внутрь фабрики.
-    """
-    for attr in _COOKIES_PATH_ATTRS:
-        val = getattr(_cookies_mod, attr, None)
-        if val:
-            return str(val)
-
-    lc = getattr(_cookies_mod, "load_cookies", None)
-    if lc is not None:
-        globals_dict = getattr(lc, "__globals__", {}) or {}
-        for attr in _COOKIES_PATH_ATTRS:
-            if attr in globals_dict and globals_dict[attr]:
-                return str(globals_dict[attr])
-
-        closure = getattr(lc, "__closure__", None) or ()
-        for cell in closure:
-            try:
-                val = cell.cell_contents
-            except ValueError:
-                continue
-            if isinstance(val, str) and val.endswith(".json"):
-                return val
-
-    return None
-
-
-def _detect_cookies_format(path: str) -> str:
-    """'list' или 'dict_cookies' — как cookies.json хранит cookies."""
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict) and isinstance(data.get("cookies"), list):
-            return "dict_cookies"
-        if isinstance(data, list):
-            return "list"
-    except (FileNotFoundError, ValueError, OSError):
-        pass
-    return "list"
-
-
-async def _get_fresh_cookies(parser: AvitoParser) -> list[dict]:
-    """Достать текущие cookies из браузерного context parser'а.
-
-    Пробует несколько API на случай разных реализаций Camoucat/Playwright:
-      * parser.context.cookies() / _context / browser_context;
-      * parser.export_cookies() / get_cookies() / dump_cookies() и т.п.
-
-    Возвращает список dict-ов; пустой список — не удалось.
-    """
-    # 1) Playwright-style: context.cookies()
-    for ctx_attr in ("context", "_context", "browser_context"):
-        ctx = getattr(parser, ctx_attr, None)
-        if ctx is None:
-            continue
-        cookies_fn = getattr(ctx, "cookies", None)
-        if cookies_fn is None:
-            continue
-        try:
-            result = cookies_fn()
-            if inspect.isawaitable(result):
-                result = await result
-            if result:
-                return [dict(c) for c in result if isinstance(c, dict)]
-        except Exception:
-            log.exception("monitor: parser.%s.cookies() упал", ctx_attr)
-
-    # 2) Parser-level методы
-    for method_name in (
-        "export_cookies",
-        "get_cookies",
-        "dump_cookies",
-        "current_cookies",
-        "session_cookies",
-    ):
-        method = getattr(parser, method_name, None)
-        if method is None:
-            continue
-        try:
-            result = method()
-            if inspect.isawaitable(result):
-                result = await result
-            if isinstance(result, list):
-                return [dict(c) for c in result if isinstance(c, dict)]
-            if isinstance(result, dict) and isinstance(result.get("cookies"), list):
-                return [dict(c) for c in result["cookies"] if isinstance(c, dict)]
-        except Exception:
-            log.exception("monitor: parser.%s() упал", method_name)
-
-    return []
-
-
-async def _save_cookies(cookies: list[dict]) -> bool:
-    """Сохранить свежие cookies в cookies.json.
-
-    Порядок:
-      1) Если в .cookies есть save_cookies() — делегируем (там точно
-         правильный путь и формат).
-      2) Иначе — пишем сами: находим путь, определяем формат
-         (list / dict_cookies), пишем атомарно через .tmp + os.replace.
-    """
-    if not cookies:
-        log.warning("monitor: _save_cookies — пустой список, пропуск")
-        return False
-
-    # 1) Делегирование
-    save_fn = getattr(_cookies_mod, "save_cookies", None)
-    if save_fn is not None:
-        try:
-            result = save_fn(cookies)
-            if inspect.isawaitable(result):
-                result = await result
-            if result is False:
-                log.warning("monitor: cookies.save_cookies() вернул False")
-                return False
-            log.info(
-                "monitor: cookies.json обновлён через save_cookies() "
-                "(%d cookies, fingerprint=%s)",
-                len(cookies),
-                _cookies_fingerprint(cookies),
-            )
-            return True
-        except Exception:
-            log.exception(
-                "monitor: cookies.save_cookies() упал — пробую fallback",
-            )
-
-    # 2) Fallback — пишем сами
-    path = _resolve_cookies_path()
-    if not path:
-        log.warning(
-            "monitor: путь cookies.json не найден — сохранение пропущено",
-        )
-        return False
-
-    try:
-        cleaned: list[dict] = []
-        for c in cookies:
-            if not isinstance(c, dict):
-                continue
-            name = c.get("name")
-            value = c.get("value")
-            if not name or value is None:
-                continue
-            # Копируем, но убираем None-поля — они могут ломать load
-            item = {k: v for k, v in c.items() if v is not None}
-            cleaned.append(item)
-
-        if not cleaned:
-            log.warning(
-                "monitor: свежие cookies пусты после нормализации — пропуск",
-            )
-            return False
-
-        fmt = _detect_cookies_format(path)
-        payload: Any
-        if fmt == "dict_cookies":
-            payload = {"cookies": cleaned}
-        else:
-            payload = cleaned
-
-        tmp_path = f"{path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)
-
-        log.info(
-            "monitor: cookies.json обновлён (%d cookies, fingerprint=%s, "
-            "format=%s, path=%s)",
-            len(cleaned),
-            _cookies_fingerprint(cleaned),
-            fmt,
-            path,
-        )
-        return True
-    except Exception:
-        log.exception("monitor: не удалось записать cookies.json")
-        return False
-
-
-# ============================================================
 # POSTGRESQL: ПОИСКИ И ПРОКСИ
 # ============================================================
 
@@ -800,24 +513,6 @@ def _get_backup_proxy(
 # ============================================================
 # CAMOUCAT / COOKIES
 # ============================================================
-
-
-async def _save_parser_cookies(parser: AvitoParser) -> bool:
-    """Persist fresh cookies after an IP rotation that happened during enrich."""
-    try:
-        fresh = await asyncio.wait_for(
-            _get_fresh_cookies(parser),
-            timeout=COOKIE_RELOAD_TIMEOUT_SEC,
-        )
-        if not fresh:
-            log.warning("monitor: нет свежих cookies для сохранения после enrich")
-            return False
-        return await _save_cookies(fresh)
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        log.exception("monitor: не удалось сохранить cookies после enrich-ротации")
-        return False
 
 
 async def _load_cookies(parser: AvitoParser) -> int:
@@ -877,13 +572,6 @@ def _build_timeouts() -> ParserTimeouts:
         enrich_penalty_decay_sec=ENRICH_PENALTY_DECAY_SEC,
         enrich_max_rotations=ENRICH_MAX_ROTATIONS,
         enrich_rotation_wait_sec=ENRICH_ROTATION_WAIT_SEC,
-        browser_start_timeout_sec=BROWSER_START_TIMEOUT_SEC,
-        context_create_timeout_sec=CONTEXT_CREATE_TIMEOUT_SEC,
-        page_create_timeout_sec=PAGE_CREATE_TIMEOUT_SEC,
-        page_route_timeout_sec=PAGE_ROUTE_TIMEOUT_SEC,
-        browser_close_timeout_sec=BROWSER_CLOSE_TIMEOUT_SEC,
-        cookie_reload_timeout_sec=COOKIE_RELOAD_TIMEOUT_SEC,
-        session_warmup_timeout_sec=SESSION_WARMUP_TIMEOUT_SEC,
     )
 
 
@@ -894,17 +582,10 @@ async def _create_parser(proxy: str | None) -> AvitoParser:
         timeouts=_build_timeouts(),
         rotate_ip_callback=_rotate_ip_on_429,
         reload_cookies_callback=_load_cookies,
-        save_cookies_callback=_save_parser_cookies,
     )
     try:
-        await asyncio.wait_for(
-            parser.start(),
-            timeout=BROWSER_START_TIMEOUT_SEC + CONTEXT_CREATE_TIMEOUT_SEC + 5.0,
-        )
-        await asyncio.wait_for(
-            _load_cookies(parser),
-            timeout=COOKIE_RELOAD_TIMEOUT_SEC,
-        )
+        await parser.start()
+        await _load_cookies(parser)
         return parser
     except Exception:
         try:
@@ -923,98 +604,41 @@ async def _close_parser(parser: AvitoParser | None) -> None:
         log.exception("monitor: ошибка закрытия Camoucat")
 
 
-# [PATCH 12] Проверка, что parser и его context живы.
-def _parser_alive(parser: AvitoParser | None) -> bool:
-    """True, если у parser есть живой (не закрытый) context.
-
-    Используется в monitor_loop, чтобы не гонять следующие поиски
-    по мёртвому браузеру после TargetClosedError: пересоздаём
-    parser заранее.
-    """
-    if parser is None:
-        return False
-    ctx = getattr(parser, "context", None)
-    browser = getattr(parser, "browser", None)
-    if ctx is None or browser is None:
-        return False
-    try:
-        if ctx.is_closed():
-            return False
-    except Exception:
-        return False
-    # Playwright Browser exposes is_connected(); проверяем его тоже,
-    # потому что один только context.is_closed() не всегда выявляет
-    # потерю browser process/transport.
-    is_connected = getattr(browser, "is_connected", None)
-    if callable(is_connected):
-        try:
-            if not is_connected():
-                return False
-        except Exception:
-            return False
-    return True
-
-
 # ============================================================
-# [PATCH 10/11/13] REFRESH SESSION AFTER IP ROTATION
+# [PATCH 10] REFRESH SESSION AFTER IP ROTATION
 # ============================================================
 
 
 async def _refresh_session_after_rotation(parser: AvitoParser) -> bool:
-    """Восстанавливает браузер и свежую сессию после смены IP.
+    """Перезапускает браузер и получает свежую сессию Avito для нового IP.
 
-    Каждый потенциально зависающий шаг ограничен таймаутом. Свежие
-    session cookies по-прежнему обязательны: без них повторный запрос
-    не выполняется.
+    Порядок важен:
+        1) close() — рвём старый context с cookies старого IP;
+        2) start() — новый Camoucat (новый fingerprint);
+        3) _load_cookies — cookies.json (там ещё старые cssid/pow_*);
+        4) _clear_stale_session_cookies — выкидываем привязанные к IP;
+        5) _warmup_fresh_session — Avito выдаёт новые Set-Cookie.
+
+    Возвращает True, если браузер перезапущен и страница готова
+    к ретраю. False — ретраить нельзя, надо останавливать цикл.
     """
     try:
-        restarted = await asyncio.wait_for(
-            parser._restart_browser(
-                "monitor: refresh after IP rotation",
-                reload_cookies=True,
-            ),
-            timeout=(
-                BROWSER_CLOSE_TIMEOUT_SEC * 2
-                + BROWSER_START_TIMEOUT_SEC
-                + CONTEXT_CREATE_TIMEOUT_SEC
-                + COOKIE_RELOAD_TIMEOUT_SEC
-                + 15.0
-            ),
-        )
-        if not restarted:
-            log.error(
-                "monitor: browser/context не восстановлен после ротации IP"
-            )
-            return False
+        await parser.close()
+        await parser.start()
+        await _load_cookies(parser)
 
-        # Удаляем cookies, привязанные к старому IP.
+        # Чистим stale session cookies (cssid/pow_*/_avisc) — они
+        # привязаны к старому IP и вызовут 429 на первом же запросе.
         try:
-            await asyncio.wait_for(
-                parser._clear_stale_session_cookies(),
-                timeout=COOKIE_RELOAD_TIMEOUT_SEC,
-            )
-        except asyncio.CancelledError:
-            raise
+            await parser._clear_stale_session_cookies()
         except Exception:
             log.exception(
                 "monitor: ошибка _clear_stale_session_cookies после ротации",
             )
 
-        # Warmup имеет собственный внутренний retry на TargetClosedError.
+        # Warmup: даём браузеру получить новые session cookies для нового IP.
         try:
-            warmed = await asyncio.wait_for(
-                parser._warmup_fresh_session(),
-                timeout=(
-                    SESSION_WARMUP_TIMEOUT_SEC * 2
-                    + BROWSER_START_TIMEOUT_SEC
-                    + CONTEXT_CREATE_TIMEOUT_SEC
-                    + COOKIE_RELOAD_TIMEOUT_SEC
-                    + BROWSER_CLOSE_TIMEOUT_SEC * 2
-                    + 10.0
-                ),
-            )
-        except asyncio.CancelledError:
-            raise
+            warmed = await parser._warmup_fresh_session()
         except Exception:
             warmed = False
             log.exception("monitor: ошибка _warmup_fresh_session после ротации")
@@ -1022,46 +646,13 @@ async def _refresh_session_after_rotation(parser: AvitoParser) -> bool:
         if not warmed:
             log.warning(
                 "monitor: warmup не получил свежие session cookies — "
-                "сессия после ротации не обновлена, ретрай отменён",
+                "ретрай может снова дать 429/439",
             )
-            return False
-
-        # Сохраняем именно cookies из нового browser context.
-        try:
-            fresh = await asyncio.wait_for(
-                _get_fresh_cookies(parser),
-                timeout=COOKIE_RELOAD_TIMEOUT_SEC,
+        else:
+            log.info(
+                "monitor: сессия обновлена после ротации IP "
+                "(браузер перезапущен, cookies перезагружены)",
             )
-            if fresh:
-                saved = await _save_cookies(fresh)
-                if not saved:
-                    log.warning(
-                        "monitor: свежие cookies получены (%d), но "
-                        "не сохранены в cookies.json",
-                        len(fresh),
-                    )
-            else:
-                log.warning(
-                    "monitor: после warmup не удалось получить cookies "
-                    "из browser context — cookies.json остался старым",
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception(
-                "monitor: ошибка сохранения свежих cookies после warmup",
-            )
-
-        if not _parser_alive(parser):
-            log.error(
-                "monitor: после warmup браузер/контекст снова недоступен"
-            )
-            return False
-
-        log.info(
-            "monitor: сессия обновлена после ротации IP "
-            "(браузер перезапущен, cookies обновлены и сохранены)",
-        )
         return True
 
     except asyncio.CancelledError:
@@ -1101,23 +692,7 @@ async def _fetch_items(
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
-        log.warning(
-            "monitor: поиск %s — таймаут получения HTML; "
-            "закрываю зависший parser для пересоздания перед следующим поиском",
-            search_id,
-        )
-        try:
-            await asyncio.wait_for(
-                parser.close(),
-                timeout=BROWSER_CLOSE_TIMEOUT_SEC * 2 + 5.0,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception(
-                "monitor: не удалось закрыть зависший parser поиска %s",
-                search_id,
-            )
+        log.warning("monitor: поиск %s — таймаут получения HTML", search_id)
         return FETCH_NETWORK_ERROR, None
     except Exception as exc:
         status = _exception_status(exc)
@@ -1201,13 +776,13 @@ async def _fetch_items(
     return FETCH_OK, items
 
 
-# [PATCH 10/13] Один ретрай после ротации IP.
+# [PATCH 10] Один ретрай после ротации IP.
 async def _retry_after_rotation(
     parser: AvitoParser,
     url: str,
     search_id: int,
 ) -> tuple[str, list[ParserItem] | None] | None:
-    """После 429/антибот-страницы: ротация → refresh сессии → пауза 30с → 1 ретрай.
+    """После 429/антибот-страницы: ротация → refresh сессии → 1 ретрай.
 
     Возвращает:
         (FETCH_OK, items) — ретрай удался;
@@ -1238,8 +813,7 @@ async def _retry_after_rotation(
         return None
 
     # 2. Refresh сессии: перезапуск браузера, перезагрузка cookies,
-    #    чистка stale-cookies, warmup свежей сессии Avito,
-    #    [PATCH 13] сохранение свежих cookies в cookies.json.
+    #    чистка stale-cookies, warmup свежей сессии Avito.
     refreshed = await _refresh_session_after_rotation(parser)
     if not refreshed:
         log.error(
@@ -1248,17 +822,6 @@ async def _retry_after_rotation(
             search_id,
         )
         return None
-
-    # [PATCH 13] Даём новому IP + свежей сессии устояться перед ретраем.
-    log.info(
-        "monitor: поиск %s — пауза %.1f сек после ротации IP и refresh сессии",
-        search_id,
-        ROTATION_WAIT_BEFORE_RETRY_SEC,
-    )
-    try:
-        await asyncio.sleep(ROTATION_WAIT_BEFORE_RETRY_SEC)
-    except asyncio.CancelledError:
-        raise
 
     # 3. Один ретрай get_page_html с новым IP и свежей сессией.
     timeout2 = _jitter(SCRAPE_TIMEOUT_MIN, SCRAPE_TIMEOUT_MAX)
@@ -1282,21 +845,9 @@ async def _retry_after_rotation(
         raise
     except asyncio.TimeoutError:
         log.warning(
-            "monitor: поиск %s — ретрай после ротации: таймаут HTML; "
-            "закрываю parser для безопасного пересоздания",
+            "monitor: поиск %s — ретрай после ротации: таймаут HTML",
             search_id,
         )
-        try:
-            await asyncio.wait_for(
-                parser.close(),
-                timeout=BROWSER_CLOSE_TIMEOUT_SEC * 2 + 5.0,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception(
-                "monitor: не удалось закрыть parser после таймаута ретрая",
-            )
         return FETCH_NETWORK_ERROR, None
     except Exception:
         log.exception(
@@ -1492,52 +1043,8 @@ async def _send_test_to_admin(
 
 
 # ============================================================
-# ПРЕДФИЛЬТР КАРТОЧЕК
+# ENRICH
 # ============================================================
-
-
-def _prefilter_items(
-    search_id: int,
-    items: list[ParserItem],
-) -> list[ParserItem]:
-    seen_ids = _seen.setdefault(search_id, OrderedDict())
-    now = datetime.now(timezone.utc)
-    checkpoint = _last_check.get(search_id)
-
-    candidates: list[ParserItem] = []
-    skipped_seen = 0
-    skipped_old = 0
-
-    for item in items:
-        item_id = _id(item)
-        if not item_id or item_id in seen_ids:
-            skipped_seen += 1
-            continue
-
-        published_at = _date(item)
-        if published_at is not None:
-            age_sec = (now - published_at).total_seconds()
-            if age_sec < 0 or age_sec > MIN_AGE_SEC:
-                _remember(search_id, item_id)
-                skipped_old += 1
-                continue
-            if checkpoint is not None and published_at <= checkpoint:
-                _remember(search_id, item_id)
-                skipped_old += 1
-                continue
-
-        candidates.append(item)
-
-    if skipped_seen or skipped_old:
-        log.info(
-            "monitor: поиск %s — prefilter seen_hit=%d old=%d candidates=%d",
-            search_id,
-            skipped_seen,
-            skipped_old,
-            len(candidates),
-        )
-
-    return candidates
 
 
 async def _enrich_candidates(
@@ -1591,7 +1098,7 @@ async def _enrich_candidates(
 
 
 # ============================================================
-# НОВИЗНА, published_at И ЛИМИТ 1800 СЕКУНД (30 МИНУТ)
+# НОВИЗНА И ОТПРАВКА
 # ============================================================
 
 
@@ -1600,43 +1107,72 @@ async def _process_items(
     row: dict,
     items: list[ParserItem],
 ) -> bool:
+    """Отправка + персистенция кандидатов (после enrich).
+
+    Порядок: create_notification (reserve) → send_new_item.
+    - create_notification вернул None → уже в notifications → skip.
+    - send упал → запись в БД уже есть, повтора не будет (без дублей).
+    - send успешен → запись в БД уже есть (reserve).
+
+    Старые карточки (age > MIN_AGE_SEC) помечаются через
+    add_processed_bulk (без отправки).
+    """
     search_id = int(row["search_id"])
     tg_id = int(row["tg_id"])
     now = datetime.now(timezone.utc)
-    checkpoint = _last_check.get(search_id)
 
-    seen_ids = _seen.setdefault(search_id, OrderedDict())
     all_ok = True
     sent_count = 0
     skipped_old = 0
-    skipped_no_date = 0
+    skipped_dup = 0
 
     for item in items:
         item_id = _id(item)
-        if not item_id or item_id in seen_ids:
+        if not item_id:
             continue
 
         published_at = _date(item)
-        if published_at is None:
-            # [PATCH 1] НЕ в _seen — дадим шанс в следующем цикле.
-            _remember_no_date(search_id, item_id)
-            skipped_no_date += 1
+
+        # --- возраст (только для карточек с датой) ---
+        if published_at is not None:
+            age_sec = (now - published_at).total_seconds()
+            if age_sec < 0 or age_sec > MIN_AGE_SEC:
+                # Слишком старая / из будущего — помечаем как обработанную,
+                # не отправляем.
+                try:
+                    await porster.add_processed_bulk(search_id, [item_id])
+                except Exception:
+                    log.exception(
+                        "monitor: не удалось пометить %s как обработанное",
+                        item_id,
+                    )
+                skipped_old += 1
+                continue
+
+        # --- reserve в notifications (ON CONFLICT DO NOTHING RETURNING *) ---
+        try:
+            row_db = await porster.create_notification(
+                search_id=search_id,
+                avito_id=item_id,
+                title=str(_value(item, "title", default="") or ""),
+                price=str(_value(item, "price_string", "price", default="") or ""),
+                url=str(_value(item, "url", default="") or ""),
+            )
+        except Exception:
+            all_ok = False
+            log.exception(
+                "monitor: ошибка reserve create_notification для %s",
+                item_id,
+            )
             continue
 
-        # [PATCH 1] Дата нашлась — снимаем pending-метку.
-        _clear_no_date(search_id, item_id)
-
-        age_sec = (now - published_at).total_seconds()
-        if age_sec < 0 or age_sec > MIN_AGE_SEC:
-            _remember(search_id, item_id)
-            skipped_old += 1
+        if row_db is None:
+            # Уже есть в notifications → crash-recovery или гонка.
+            # Ничего не отправляем.
+            skipped_dup += 1
             continue
 
-        if checkpoint is not None and published_at <= checkpoint:
-            _remember(search_id, item_id)
-            skipped_old += 1
-            continue
-
+        # --- send ---
         try:
             sent = await send_new_item(bot, tg_id, item)
         except Exception:
@@ -1648,52 +1184,34 @@ async def _process_items(
 
         if not sent:
             all_ok = False
+            # Запись в notifications уже есть (reserve).
+            # Повтора не будет — приоритет «без дублей».
             log.error(
-                "monitor: объявление %s не отправлено; оставляю для повтора",
+                "monitor: объявление %s не отправлено в Telegram, "
+                "но запись в БД есть (повтор не будет)",
                 item_id,
             )
             continue
 
-        try:
-            await porster.create_notification(
-                search_id=search_id,
-                avito_id=item_id,
-                title=str(_value(item, "title", default="") or ""),
-                price=str(_value(item, "price_string", "price", default="") or ""),
-                url=str(_value(item, "url", default="") or ""),
-            )
-        except Exception:
-            all_ok = False
-            log.exception(
-                "monitor: объявление %s отправлено, но не сохранено в БД",
-                item_id,
-            )
-
-        _remember(search_id, item_id)
         sent_count += 1
-
-    if all_ok:
-        _last_check[search_id] = now
 
     if sent_count:
         log.info(
-            "monitor: поиск %s — отправлено свежих объявлений: %d",
+            "monitor: поиск %s — отправлено: %d",
             search_id,
             sent_count,
         )
     if skipped_old:
         log.info(
-            "monitor: поиск %s — пропущено старых/не новых объявлений: %d",
+            "monitor: поиск %s — пропущено старых/из будущего: %d",
             search_id,
             skipped_old,
         )
-    if skipped_no_date:
+    if skipped_dup:
         log.warning(
-            "monitor: поиск %s — пропущено без published_at: %d "
-            "(в pending до %ds)",
+            "monitor: поиск %s — пропущено уже в notifications (recovery): %d",
             search_id,
-            skipped_no_date,
-            NO_DATE_TTL_SEC,
+            skipped_dup,
         )
 
     return all_ok
@@ -1718,6 +1236,7 @@ async def _process_search(
         log.warning("monitor: у поиска %s пустая ссылка", search_id)
         return FETCH_OK
 
+    # --- fetch (с backup-прокси и 429-ротацией — без изменений) ---
     result, items = await _fetch_with_one_backup(
         parser=parser,
         primary_proxy=primary_proxy,
@@ -1735,11 +1254,70 @@ async def _process_search(
         _stats["avito_errors"] += 1
         return result
 
-    # [PATCH 1] TTL-просроченные no-date → в _seen, чтобы не жечь enrich вечно.
-    _expire_no_date(search_id)
+    all_ids = [_id(it) for it in items if _id(it)]
 
-    candidates = _prefilter_items(search_id, items)
+    # --- baseline check (DB) ---
+    try:
+        baseline = await porster.get_search_baseline(search_id)
+    except Exception:
+        log.exception(
+            "monitor: поиск %s — ошибка get_search_baseline",
+            search_id,
+        )
+        return FETCH_ERROR
 
+    if baseline is None:
+        # [PATCH 2] BASELINE: первый обход этого search_id.
+        # Запоминаем ВСЁ в notifications, НИЧЕГО НЕ ОТПРАВЛЯЕМ.
+        # Новая ссылка (новый search_id) тоже сначала проходит baseline.
+        try:
+            added = await porster.mark_baseline(search_id, all_ids)
+        except Exception:
+            log.exception(
+                "monitor: поиск %s — ошибка mark_baseline",
+                search_id,
+            )
+            return FETCH_ERROR
+
+        log.info(
+            "monitor: поиск %s — BASELINE: запомнено %d в notifications; "
+            "отправка начнётся со следующего цикла",
+            search_id,
+            added,
+        )
+        return FETCH_OK
+
+    # --- delta (обычный цикл) ---
+    if not all_ids:
+        log.debug("monitor: поиск %s — карточек нет", search_id)
+        return FETCH_OK
+
+    try:
+        new_ids = await porster.filter_new_candidates(search_id, all_ids)
+    except Exception:
+        log.exception(
+            "monitor: поиск %s — ошибка filter_new_candidates",
+            search_id,
+        )
+        return FETCH_ERROR
+
+    if not new_ids:
+        log.debug(
+            "monitor: поиск %s — новых карточек нет (все в notifications)",
+            search_id,
+        )
+        return FETCH_OK
+
+    candidates = [it for it in items if _id(it) in new_ids]
+
+    log.info(
+        "monitor: поиск %s — кандидатов после DB-фильтра: %d (из %d)",
+        search_id,
+        len(candidates),
+        len(items),
+    )
+
+    # --- enrich: 1 раз (не упорно). 429 внутри — RateLimitedDuringEnrich ---
     try:
         await _enrich_candidates(parser, search_id, candidates)
     except RateLimitedDuringEnrich as exc:
@@ -1752,6 +1330,7 @@ async def _process_search(
         )
         return FETCH_RESTRICTED
 
+    # --- send + persist ---
     await _process_items(bot, row, candidates)
     return FETCH_OK
 
@@ -1768,8 +1347,7 @@ async def monitor_loop(bot: Bot) -> None:
         "между циклами=%d-%d сек | scrape timeout=%d-%d сек | "
         "пул прокси=%d | резервных попыток=%d | "
         "возраст <= %d сек | enrich max=%d | process timeout=%d сек | "
-        "смена IP при 429: url=%s proxy_key=%s | "
-        "пауза после ротации=%.0f сек | ADMIN_IDS=%s",
+        "смена IP при 429: url=%s proxy_key=%s | ADMIN_IDS=%s",
         SEARCH_PAUSE_MIN,
         SEARCH_PAUSE_MAX,
         CHECK_INTERVAL_MIN,
@@ -1783,7 +1361,6 @@ async def monitor_loop(bot: Bot) -> None:
         PROCESS_TIMEOUT,
         _IP_ROTATE_URL or "не задан",
         "задан" if _IP_ROTATE_API_TOKEN else "не задан",
-        ROTATION_WAIT_BEFORE_RETRY_SEC,
         sorted(ADMIN_IDS) if ADMIN_IDS else "пусто",
     )
 
@@ -1831,36 +1408,6 @@ async def monitor_loop(bot: Bot) -> None:
 
                 for index, row in enumerate(searches):
                     search_id = row.get("search_id")
-
-                    # [PATCH 12] Если parser умер на предыдущем поиске
-                    # (TargetClosedError), пересоздаём Camoucat до
-                    # следующего, а не долбимся в мёртвый context.
-                    if not _parser_alive(parser):
-                        log.warning(
-                            "monitor: parser dead перед поиском %s — "
-                            "пересоздаю Camoucat",
-                            search_id,
-                        )
-                        await _close_parser(parser)
-                        try:
-                            parser = await _create_parser(primary_proxy)
-                            log.info(
-                                "monitor: Camoucat пересоздан; "
-                                "основной прокси: %s",
-                                "без прокси"
-                                if primary_proxy is None
-                                else "из пула БД",
-                            )
-                        except Exception:
-                            log.exception(
-                                "monitor: не удалось пересоздать Camoucat "
-                                "перед поиском %s",
-                                search_id,
-                            )
-                            _stats["avito_errors"] += 1
-                            parser = None
-                            break
-
                     try:
                         result = await asyncio.wait_for(
                             _process_search(
