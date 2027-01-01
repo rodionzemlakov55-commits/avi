@@ -41,3 +41,60 @@ def _configure_root() -> None:
 def get_logger(name: str) -> logging.Logger:
     _configure_root()
     return logging.getLogger(name)
+
+
+def clear_logs() -> None:
+    """Удаляет/обнуляет все логи перед запуском приложения.
+
+    Что делает:
+      1. Удаляет бэкапы ротации: <LOG_PATH>.1 ... <LOG_PATH>.5.
+      2. Если root уже имеет FileHandler (файл открыт на запись) —
+         обнуляет его поток через seek(0)+truncate(0). Работает и на
+         Linux, и на Windows; активный handler не ломается.
+      3. Если handler'ов ещё нет (clear_logs вызвали до первого
+         get_logger) — создаёт/обнуляет файл LOG_PATH.
+
+    Вызывать В НАЧАЛЕ main(), до первого log.info(...).
+    Повторный вызов безопасен.
+    """
+    path = Path(LOG_PATH)
+
+    # 1. Удалить бэкапы ротации (app.log.1, app.log.2, ...).
+    for backup in path.parent.glob(f"{path.name}.*"):
+        try:
+            backup.unlink()
+        except OSError:
+            pass
+
+    # 2. Обнулить активный FileHandler, если он уже создан.
+    #    (root создаётся при первом get_logger — т.е. при импорте run.py
+    #     handler уже есть, и файл открыт на запись).
+    root = logging.getLogger()
+    truncated = False
+    for handler in list(root.handlers):
+        if not isinstance(handler, logging.FileHandler):
+            continue
+        stream = getattr(handler, "stream", None)
+        if stream is None:
+            continue
+        try:
+            handler.acquire()
+            try:
+                stream.seek(0)
+                stream.truncate(0)
+                stream.flush()
+            finally:
+                handler.release()
+            truncated = True
+        except Exception:
+            pass
+
+    # 3. Если handler'ов нет (вызвали до первого get_logger) —
+    #    создаём/обнуляем файл напрямую.
+    if not truncated:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w", encoding="utf-8"):
+                pass
+        except OSError:
+            pass
