@@ -3,6 +3,7 @@ import asyncio
 import uuid
 import time
 from datetime import datetime
+
 import asyncpg
 
 from system.conf import CONFIG
@@ -214,6 +215,51 @@ async def delete_search(user_id: int, search_id: int) -> bool:
     return deleted_id is not None
 
 
+# [PATCH 2] BASELINE: первый обход search_id.
+# baseline_at IS NULL  → baseline ещё не делался (первый цикл, ничего не отправляем).
+# baseline_at NOT NULL → delta-режим (обычные отправки новых карточек).
+
+async def get_search_baseline(search_id: int) -> datetime | None:
+    """None → baseline ещё не было. Иначе — момент завершения baseline."""
+    async with get_pool().acquire() as conn:
+        return await conn.fetchval(
+            "SELECT baseline_at FROM searches WHERE id = $1",
+            search_id,
+        )
+
+
+async def mark_baseline(search_id: int, avito_ids: list[str]) -> int:
+    """Атомарно: bulk INSERT в notifications + baseline_at = NOW().
+
+    Возвращает число вставленных строк. ON CONFLICT — идемпотентно
+    (повторный baseline для того же search_id не создаст дублей).
+    Транзакция защищает от полусостояния: либо и notifications,
+    и baseline_at, либо ничего.
+    """
+    async with get_pool().acquire() as conn:
+        async with conn.transaction():
+            inserted = 0
+            if avito_ids:
+                result = await conn.execute(
+                    """
+                    INSERT INTO notifications
+                        (search_id, avito_id, title, price, url)
+                    SELECT $1, unnest($2::text[]), '', '', ''
+                    ON CONFLICT (search_id, avito_id) DO NOTHING
+                    """,
+                    search_id, avito_ids,
+                )
+                parts = result.split()
+                inserted = int(parts[-1]) if parts and parts[-1].isdigit() else 0
+
+            await conn.execute(
+                "UPDATE searches SET baseline_at = NOW() "
+                "WHERE id = $1 AND baseline_at IS NULL",
+                search_id,
+            )
+            return inserted
+
+
 
 # ==========================================
 # NOTIFICATIONS
@@ -234,23 +280,55 @@ async def create_notification(
         )
 
 
-async def has_notification(search_id: int, avito_id: str) -> bool:
-    """True, если уведомление по (search_id, avito_id) уже есть в БД.
+# [PATCH 2] DELTA-фильтр: что из текущей выдачи ещё не обработано.
+# notifications используется как «seen + sent» вместе: baseline пишет
+# туда пустые строки, отправка — с реальными полями.
 
-    Используется monitor'ом для карточек без published_at:
-    вместо бесконечного ретрая enrich — проверка БД перед отправкой.
+async def filter_new_candidates(
+    search_id: int,
+    avito_ids: list[str],
+) -> set[str]:
+    """Возвращает подмножество avito_ids, которых НЕТ в notifications.
+
+    Один SELECT. Используется в monitor.py: отсеивает всё, что уже
+    когда-либо обработано (baseline / отправлено / seen).
     """
+    if not avito_ids:
+        return set()
     async with get_pool().acquire() as conn:
-        row = await conn.fetchrow(
+        rows = await conn.fetch(
             """
-            SELECT 1
-            FROM notifications
-            WHERE search_id = $1 AND avito_id = $2
-            LIMIT 1
+            SELECT avito_id FROM notifications
+            WHERE search_id = $1 AND avito_id = ANY($2::text[])
             """,
-            search_id, avito_id,
+            search_id, avito_ids,
         )
-        return row is not None
+    excluded = {r["avito_id"] for r in rows}
+    return set(avito_ids) - excluded
+
+
+async def add_processed_bulk(
+    search_id: int,
+    avito_ids: list[str],
+) -> int:
+    """Bulk INSERT в notifications без отправки (для «старых» карточек).
+
+    Идемпотентно. Возвращает число вставленных строк.
+    """
+    if not avito_ids:
+        return 0
+    async with get_pool().acquire() as conn:
+        result = await conn.execute(
+            """
+            INSERT INTO notifications
+                (search_id, avito_id, title, price, url)
+            SELECT $1, unnest($2::text[]), '', '', ''
+            ON CONFLICT (search_id, avito_id) DO NOTHING
+            """,
+            search_id, avito_ids,
+        )
+        parts = result.split()
+        return int(parts[-1]) if parts and parts[-1].isdigit() else 0
 
 
 async def get_search_items(search_id: int, limit: int = 5) -> list[asyncpg.Record]:
@@ -265,6 +343,7 @@ async def get_search_items(search_id: int, limit: int = 5) -> list[asyncpg.Recor
             """,
             search_id, limit,
         )
+
 
 # ==========================================
 # PROXIES
