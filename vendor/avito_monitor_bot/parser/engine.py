@@ -136,7 +136,8 @@ class AvitoParser:
     - ротацию IP через callback (rotate_ip_callback) при 429;
     - перезапуск браузера + перезагрузку cookies после ротации;
     - [PATCH A] warmup свежей сессии после ротации (получение
-      новых cssid/pow_solved/_avisc с нового IP).
+      новых cssid/pow_solved/_avisc с нового IP) + сохранение
+      свежих cookies через save_cookies_callback.
     """
 
     def __init__(
@@ -485,6 +486,31 @@ class AvitoParser:
     # ========================================================
 
     async def _warmup_fresh_session(self) -> bool:
+        """Обёртка: получает свежие cookies и при успехе сохраняет их
+        в cookies.json через save_cookies_callback.
+
+        Раньше свежие cookies после ротации оставались только в браузере
+        и терялись при следующем рестарте. Теперь сохраняются — на
+        следующем рестарте _load_cookies подтянет их из файла, а
+        _clear_stale_session_cookies не выкинет (они свежие для
+        текущего IP).
+        """
+        success = await self._warmup_fresh_session_inner()
+        if success:
+            saved = await self._save_fresh_cookies()
+            if not saved:
+                log.warning(
+                    "AvitoParser: свежие session cookies получены, "
+                    "но сохранить их в cookies.json не удалось",
+                )
+            else:
+                log.info(
+                    "AvitoParser: свежие session cookies сохранены "
+                    "в cookies.json после warmup",
+                )
+        return success
+
+    async def _warmup_fresh_session_inner(self) -> bool:
         """Получает свежие session cookies; при TargetClosed делает один restart/retry."""
         async def _has_fresh_session() -> bool:
             try:
@@ -2022,7 +2048,9 @@ class AvitoParser:
             * перезапуск браузера (новый fingerprint),
             * перезагрузка cookies в новый context,
             * [PATCH 3] чистка stale cookies (cssid/pow_*/_avisc),
-            * [PATCH A] warmup свежей сессии (главная → листинг),
+            * [PATCH A] warmup свежей сессии (главная → листинг)
+              + сохранение свежих cookies через save_cookies_callback
+              (внутри _warmup_fresh_session),
             * прогрев enrich_rotation_wait_sec,
             * продолжение батча (до enrich_max_rotations раз);
           иначе — RateLimitedDuringEnrich;
@@ -2225,6 +2253,9 @@ class AvitoParser:
                                     self._clear_stale_session_cookies(),
                                     timeout=t.cookie_reload_timeout_sec,
                                 )
+                                # _warmup_fresh_session сам сохраняет
+                                # свежие cookies через _save_fresh_cookies()
+                                # при успехе.
                                 warmed = await self._warmup_fresh_session()
                             except asyncio.CancelledError:
                                 raise
@@ -2240,13 +2271,6 @@ class AvitoParser:
                                     "after IP rotation — aborting enrich batch",
                                 )
                                 raise RateLimitedDuringEnrich(status)
-
-                            saved = await self._save_fresh_cookies()
-                            if not saved:
-                                log.warning(
-                                    "AvitoParser: fresh session cookies were not "
-                                    "persisted after enrich rotation"
-                                )
 
                             page = await self._new_enrich_page()
                             if page is None:
