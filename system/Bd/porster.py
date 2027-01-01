@@ -2,7 +2,6 @@
 import asyncio
 import uuid
 import time
-from datetime import datetime
 
 import asyncpg
 
@@ -215,49 +214,65 @@ async def delete_search(user_id: int, search_id: int) -> bool:
     return deleted_id is not None
 
 
-# [PATCH 2] BASELINE: первый обход search_id.
-# baseline_at IS NULL  → baseline ещё не делался (первый цикл, ничего не отправляем).
-# baseline_at NOT NULL → delta-режим (обычные отправки новых карточек).
+# BASELINE: первый успешный обход search_id.
+# Таблица notifications одновременно хранит обработанные объявления
+# и служит признаком того, что первоначальная загрузка уже выполнялась.
+# Если первый обход вернул 0 объявлений, записываем служебный маркер:
+# иначе пустая таблица не отличалась бы от ещё не проверенного поиска.
 
-async def get_search_baseline(search_id: int) -> datetime | None:
-    """None → baseline ещё не было. Иначе — момент завершения baseline."""
+_BASELINE_EMPTY_MARKER = "__AVITO_MONITOR_BASELINE_EMPTY__"
+
+
+async def has_search_baseline(search_id: int) -> bool:
+    """Проверяет, проходил ли поиск первоначальную загрузку."""
     async with get_pool().acquire() as conn:
-        return await conn.fetchval(
-            "SELECT baseline_at FROM searches WHERE id = $1",
+        return bool(await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM notifications
+                WHERE search_id = $1
+            )
+            """,
             search_id,
-        )
+        ))
 
 
 async def mark_baseline(search_id: int, avito_ids: list[str]) -> int:
-    """Атомарно: bulk INSERT в notifications + baseline_at = NOW().
+    """Сохраняет ID объявлений первого обхода без отправки уведомлений.
 
-    Возвращает число вставленных строк. ON CONFLICT — идемпотентно
-    (повторный baseline для того же search_id не создаст дублей).
-    Транзакция защищает от полусостояния: либо и notifications,
-    и baseline_at, либо ничего.
+    Если объявлений нет, сохраняет служебный маркер в notifications.
+    Это позволяет отличить пустой первый обход от ещё не проверенного
+    поиска без новых столбцов или таблиц.
+
+    ON CONFLICT делает операцию идемпотентной. Возвращает число
+    фактически вставленных строк.
     """
-    async with get_pool().acquire() as conn:
-        async with conn.transaction():
-            inserted = 0
-            if avito_ids:
-                result = await conn.execute(
-                    """
-                    INSERT INTO notifications
-                        (search_id, avito_id, title, price, url)
-                    SELECT $1, unnest($2::text[]), '', '', ''
-                    ON CONFLICT (search_id, avito_id) DO NOTHING
-                    """,
-                    search_id, avito_ids,
-                )
-                parts = result.split()
-                inserted = int(parts[-1]) if parts and parts[-1].isdigit() else 0
+    # Убираем пустые и повторяющиеся ID, сохраняя исходный порядок.
+    ids = list(dict.fromkeys(
+        str(avito_id).strip()
+        for avito_id in avito_ids
+        if avito_id and str(avito_id).strip()
+        and str(avito_id).strip() != _BASELINE_EMPTY_MARKER
+    ))
 
-            await conn.execute(
-                "UPDATE searches SET baseline_at = NOW() "
-                "WHERE id = $1 AND baseline_at IS NULL",
-                search_id,
-            )
-            return inserted
+    # Пустой результат тоже должен фиксировать завершение baseline.
+    if not ids:
+        ids = [_BASELINE_EMPTY_MARKER]
+
+    async with get_pool().acquire() as conn:
+        result = await conn.execute(
+            """
+            INSERT INTO notifications
+                (search_id, avito_id, title, price, url)
+            SELECT $1, unnest($2::text[]), '', '', ''
+            ON CONFLICT (search_id, avito_id) DO NOTHING
+            """,
+            search_id, ids,
+        )
+
+    parts = result.split()
+    return int(parts[-1]) if parts and parts[-1].isdigit() else 0
 
 
 
@@ -332,16 +347,23 @@ async def add_processed_bulk(
 
 
 async def get_search_items(search_id: int, limit: int = 5) -> list[asyncpg.Record]:
+    """Возвращает историю реальных объявлений, без baseline-записей."""
     async with get_pool().acquire() as conn:
         return await conn.fetch(
             """
             SELECT title, price, url, sent_at
             FROM notifications
             WHERE search_id = $1
+              AND avito_id <> $2
+              AND (
+                  BTRIM(COALESCE(title, '')) <> ''
+                  OR BTRIM(COALESCE(price, '')) <> ''
+                  OR BTRIM(COALESCE(url, '')) <> ''
+              )
             ORDER BY sent_at DESC
-            LIMIT $2
+            LIMIT $3
             """,
-            search_id, limit,
+            search_id, _BASELINE_EMPTY_MARKER, limit,
         )
 
 
