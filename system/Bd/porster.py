@@ -234,6 +234,25 @@ async def create_notification(
         )
 
 
+async def has_notification(search_id: int, avito_id: str) -> bool:
+    """True, если уведомление по (search_id, avito_id) уже есть в БД.
+
+    Используется monitor'ом для карточек без published_at:
+    вместо бесконечного ретрая enrich — проверка БД перед отправкой.
+    """
+    async with get_pool().acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT 1
+            FROM notifications
+            WHERE search_id = $1 AND avito_id = $2
+            LIMIT 1
+            """,
+            search_id, avito_id,
+        )
+        return row is not None
+
+
 async def get_search_items(search_id: int, limit: int = 5) -> list[asyncpg.Record]:
     async with get_pool().acquire() as conn:
         return await conn.fetch(
@@ -246,7 +265,6 @@ async def get_search_items(search_id: int, limit: int = 5) -> list[asyncpg.Recor
             """,
             search_id, limit,
         )
-
 
 # ==========================================
 # PROXIES
