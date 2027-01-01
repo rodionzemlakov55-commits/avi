@@ -11,17 +11,13 @@ HTTP 403/429/439 обрабатываются как ограничения до
 (mobileproxy.space: GET с proxy_key в query; параметры из окружения
 IP_ROTATE_URL и IP_ROTATE_API_TOKEN).
 
-Первый запуск (один раз за жизнь процесса) отправляет ADMIN_IDS
-одно тестовое объявление из первой ссылки — без записи в БД
-и без create_notification.
-
 [PATCH 1 — ИЗМЕНЕНО] Вся память «что уже видели» хранится в PostgreSQL
     только в таблице notifications. In-memory _seen / _last_check /
     _pending_no_date удалены.
-    Baseline = первый успешный обход search_id, для которого в
-      notifications ещё нет записей: все item_ids записываются без
-      отправки. Если объявлений нет, записывается служебный маркер.
-    Delta = в notifications уже есть записи:
+    Baseline = первый успешный обход search_id без специального
+      маркера в notifications: все item_ids и маркер записываются без
+      отправки. Маркер создаётся даже при пустой выдаче.
+    Delta = специальный маркер уже есть:
       → filter_new_candidates() отсекает уже обработанные объявления;
       → новые кандидаты идут в enrich и отправку.
     Карточки без published_at: enrich 1 раз, потом отправка как новое
@@ -69,7 +65,6 @@ from logic.Tg.usersparser import send_new_item
 from system.Bd import oberkared, porster
 from system.Logger import get_logger
 from system.conf.CONFIG import (
-    ADMIN_IDS,
     MONITOR_CHECK_INTERVAL_SEC,
     MONITOR_RATE_LIMIT_BACKOFF_SEC,
     MONITOR_SCRAPE_TIMEOUT_SEC,
@@ -81,7 +76,7 @@ log = get_logger(__name__)
 
 
 # ============================================================
-# НАСТРОЙКИ — значения тестового монитора
+# НАСТРОЙКИ МОНИТОРИНГА
 # ============================================================
 #
 # ВАЖНО: таймауты и лимиты engine.py задаются здесь и передаются
@@ -278,15 +273,13 @@ _stats = {
 }
 
 # [PATCH 1] Вся память «seen» хранится в notifications:
-#   - реальные avito_id — обработанные / отправленные объявления;
-#   - служебный маркер — пустой первоначальный обход.
+#   - реальные avito_id — baseline / обработанные / отправленные объявления;
+#   - служебный avito_id — подтверждение завершения первого обхода.
 # Отдельный флаг в searches не используется.
 # In-memory состояние удалено. Здесь только счётчики и sticky-состояние.
 
 _sticky_proxy: str | None = None
 _restricted_count: int = 0
-
-_test_sent: bool = False
 
 
 # ============================================================
@@ -1030,85 +1023,6 @@ async def _fetch_with_one_backup(
 
 
 # ============================================================
-# ТЕСТОВОЕ ОБЪЯВЛЕНИЕ АДМИНУ
-# ============================================================
-
-
-async def _send_test_to_admin(
-    bot: Bot,
-    parser: AvitoParser,
-    searches: list[dict],
-) -> bool:
-    if not ADMIN_IDS:
-        log.warning("monitor: тест — ADMIN_IDS пуст, пропуск")
-        return False
-
-    candidates = [
-        row for row in searches[:3]
-        if str(row.get("url") or "").strip()
-    ]
-    if not candidates:
-        log.warning("monitor: тест — нет поисков с url")
-        return False
-
-    for row in candidates:
-        search_id = int(row["search_id"])
-        url = str(row["url"]).strip()
-
-        try:
-            result, items = await _fetch_items(parser, url, search_id)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception(
-                "monitor: тест — ошибка fetch поиска %s",
-                search_id,
-            )
-            continue
-
-        if result != FETCH_OK or not items:
-            log.info(
-                "monitor: тест — поиск %s пуст (result=%s)",
-                search_id,
-                result,
-            )
-            continue
-
-        item = items[0]
-        item_id = _id(item)
-        sent_any = False
-
-        for admin_id in sorted(ADMIN_IDS):
-            try:
-                sent = await send_new_item(bot, admin_id, item)
-            except Exception:
-                log.exception(
-                    "monitor: тест — ошибка отправки админу %s",
-                    admin_id,
-                )
-                sent = False
-
-            if sent:
-                sent_any = True
-                log.info(
-                    "monitor: тест — объявление %s отправлено админу %s",
-                    item_id,
-                    admin_id,
-                )
-
-        if sent_any:
-            log.info(
-                "monitor: тест — успешно (search_id=%s, item=%s)",
-                search_id,
-                item_id,
-            )
-            return True
-
-    log.warning("monitor: тест — не удалось (все попытки пусты)")
-    return False
-
-
-# ============================================================
 # ENRICH
 # ============================================================
 
@@ -1284,7 +1198,127 @@ async def _process_items(
 
 
 # ============================================================
-# ОБРАБОТКА ОДНОГО ПОИСКА
+# ПЕРВЫЙ ОБХОД: BASELINE (ТОЛЬКО ЗАПОМИНАНИЕ)
+# ============================================================
+
+
+async def _process_search_baseline(
+    search_id: int,
+    items: list[ParserItem],
+) -> str:
+    """Первый успешный обход поиска: сохранить снимок, ничего не отправлять.
+
+    Функция намеренно не вызывает enrich, проверку возраста и Telegram.
+    Завершение baseline фиксируется маркером в существующей таблице
+    notifications через porster.mark_baseline().
+    """
+    all_ids = list(dict.fromkeys(_id(item) for item in items if _id(item)))
+
+    log.info(
+        "monitor: поиск %s — вызвана функция _process_search_baseline; "
+        "получено карточек=%d, уникальных ID=%d",
+        search_id,
+        len(items),
+        len(all_ids),
+    )
+
+    try:
+        added = await porster.mark_baseline(search_id, all_ids)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception(
+            "monitor: поиск %s — _process_search_baseline: ошибка mark_baseline",
+            search_id,
+        )
+        return FETCH_ERROR
+
+    log.info(
+        "monitor: поиск %s — BASELINE завершён: объявлений=%d, "
+        "добавлено записей=%d (включая маркер); отправок=0; "
+        "обычный режим начнётся со следующего обхода",
+        search_id,
+        len(all_ids),
+        added,
+    )
+    return FETCH_OK
+
+
+# ============================================================
+# ВТОРОЙ И ПОСЛЕДУЮЩИЕ ОБХОДЫ: DELTA (НОВЫЕ ОБЪЯВЛЕНИЯ)
+# ============================================================
+
+
+async def _process_search_delta(
+    bot: Bot,
+    parser: AvitoParser,
+    row: dict,
+    items: list[ParserItem],
+) -> str:
+    """Обычный обход: найти новые объявления, проверить и отправить."""
+    search_id = int(row["search_id"])
+    all_ids = list(dict.fromkeys(_id(item) for item in items if _id(item)))
+
+    log.info(
+        "monitor: поиск %s — вызвана функция _process_search_delta; "
+        "получено карточек=%d, уникальных ID=%d",
+        search_id,
+        len(items),
+        len(all_ids),
+    )
+
+    if not all_ids:
+        log.debug("monitor: поиск %s — карточек нет", search_id)
+        return FETCH_OK
+
+    # --- DB-фильтр: оставляем только ID, которых ещё нет в notifications ---
+    try:
+        new_ids = await porster.filter_new_candidates(search_id, all_ids)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception(
+            "monitor: поиск %s — ошибка filter_new_candidates",
+            search_id,
+        )
+        return FETCH_ERROR
+
+    if not new_ids:
+        log.debug(
+            "monitor: поиск %s — новых карточек нет (все в notifications)",
+            search_id,
+        )
+        return FETCH_OK
+
+    candidates = [item for item in items if _id(item) in new_ids]
+
+    log.info(
+        "monitor: поиск %s — кандидатов после DB-фильтра: %d (из %d)",
+        search_id,
+        len(candidates),
+        len(items),
+    )
+
+    # --- Получение недостающих дат только для новых кандидатов ---
+    try:
+        await _enrich_candidates(parser, search_id, candidates)
+    except RateLimitedDuringEnrich as exc:
+        _stats["rate_limit_events"] += 1
+        _stats["avito_errors"] += 1
+        log.warning(
+            "monitor: поиск %s — enrich прерван по HTTP %s → FETCH_RESTRICTED",
+            search_id,
+            exc.status,
+        )
+        return FETCH_RESTRICTED
+
+    # --- Проверка возраста, отправка и сохранение ---
+    await _process_items(bot, row, candidates)
+    return FETCH_OK
+
+
+# ============================================================
+# ДИСПЕТЧЕР: ВЫБОР BASELINE ИЛИ DELTA
 # ============================================================
 
 
@@ -1295,6 +1329,7 @@ async def _process_search(
     proxies: list[str | None],
     row: dict,
 ) -> str:
+    """Загружает выдачу и вызывает ровно одну функцию режима поиска."""
     search_id = int(row["search_id"])
     url = str(row.get("url") or "").strip()
 
@@ -1302,7 +1337,7 @@ async def _process_search(
         log.warning("monitor: у поиска %s пустая ссылка", search_id)
         return FETCH_OK
 
-    # --- fetch (с backup-прокси и 429-ротацией — без изменений) ---
+    # --- Получаем выдачу ровно один раз; backup/429 остаются общими ---
     result, items = await _fetch_with_one_backup(
         parser=parser,
         primary_proxy=primary_proxy,
@@ -1320,87 +1355,30 @@ async def _process_search(
         _stats["avito_errors"] += 1
         return result
 
-    all_ids = [_id(it) for it in items if _id(it)]
-
-    # --- baseline check (DB) ---
+    # --- Определяем режим только по специальному маркеру ---
     try:
-        baseline = await porster.has_search_baseline(search_id)
+        baseline_done = await porster.has_search_baseline(search_id)
+    except asyncio.CancelledError:
+        raise
     except Exception:
         log.exception(
-            "monitor: поиск %s — ошибка has_search_baseline",
+            "monitor: поиск %s — ошибка проверки baseline-маркера",
             search_id,
         )
         return FETCH_ERROR
 
-    if not baseline:
-        # BASELINE: первый успешный обход этого search_id.
-        # Запоминаем ВСЁ в notifications, НИЧЕГО НЕ ОТПРАВЛЯЕМ.
-        # Новая ссылка (новый search_id) тоже сначала проходит baseline.
-        try:
-            added = await porster.mark_baseline(search_id, all_ids)
-        except Exception:
-            log.exception(
-                "monitor: поиск %s — ошибка mark_baseline",
-                search_id,
-            )
-            return FETCH_ERROR
-
+    if not baseline_done:
         log.info(
-            "monitor: поиск %s — BASELINE завершён: объявлений в выдаче %d, "
-            "записей добавлено в notifications %d; отправка новых начнётся "
-            "со следующего цикла",
-            search_id,
-            len(all_ids),
-            added,
-        )
-        return FETCH_OK
-
-    # --- delta (обычный цикл) ---
-    if not all_ids:
-        log.debug("monitor: поиск %s — карточек нет", search_id)
-        return FETCH_OK
-
-    try:
-        new_ids = await porster.filter_new_candidates(search_id, all_ids)
-    except Exception:
-        log.exception(
-            "monitor: поиск %s — ошибка filter_new_candidates",
+            "monitor: поиск %s — диспетчер выбрал BASELINE",
             search_id,
         )
-        return FETCH_ERROR
-
-    if not new_ids:
-        log.debug(
-            "monitor: поиск %s — новых карточек нет (все в notifications)",
-            search_id,
-        )
-        return FETCH_OK
-
-    candidates = [it for it in items if _id(it) in new_ids]
+        return await _process_search_baseline(search_id, items)
 
     log.info(
-        "monitor: поиск %s — кандидатов после DB-фильтра: %d (из %d)",
+        "monitor: поиск %s — диспетчер выбрал DELTA",
         search_id,
-        len(candidates),
-        len(items),
     )
-
-    # --- enrich: 1 раз (не упорно). 429 внутри — RateLimitedDuringEnrich ---
-    try:
-        await _enrich_candidates(parser, search_id, candidates)
-    except RateLimitedDuringEnrich as exc:
-        _stats["rate_limit_events"] += 1
-        _stats["avito_errors"] += 1
-        log.warning(
-            "monitor: поиск %s — enrich прерван по HTTP %s → FETCH_RESTRICTED",
-            search_id,
-            exc.status,
-        )
-        return FETCH_RESTRICTED
-
-    # --- send + persist ---
-    await _process_items(bot, row, candidates)
-    return FETCH_OK
+    return await _process_search_delta(bot, parser, row, items)
 
 
 # ============================================================
@@ -1409,13 +1387,13 @@ async def _process_search(
 
 
 async def monitor_loop(bot: Bot) -> None:
-    global _sticky_proxy, _restricted_count, _test_sent
+    global _sticky_proxy, _restricted_count
     log.info(
         "monitor: запущен на Camoucat | пауза между поисками=%d-%d сек | "
         "между циклами=%d-%d сек | scrape timeout=%d-%d сек | "
         "пул прокси=%d | резервных попыток=%d | "
         "возраст <= %d сек | enrich max=%d | process timeout=%d сек | "
-        "смена IP при 429: url=%s proxy_key=%s | ADMIN_IDS=%s",
+        "смена IP при 429: url=%s proxy_key=%s",
         SEARCH_PAUSE_MIN,
         SEARCH_PAUSE_MAX,
         CHECK_INTERVAL_MIN,
@@ -1429,7 +1407,6 @@ async def monitor_loop(bot: Bot) -> None:
         PROCESS_TIMEOUT,
         _IP_ROTATE_URL or "не задан",
         "задан" if _IP_ROTATE_API_TOKEN else "не задан",
-        sorted(ADMIN_IDS) if ADMIN_IDS else "пусто",
     )
 
     while True:
@@ -1464,15 +1441,6 @@ async def monitor_loop(bot: Bot) -> None:
                     "monitor: Camoucat запущен; основной прокси: %s",
                     "без прокси" if primary_proxy is None else "из пула БД",
                 )
-
-                if not _test_sent and ADMIN_IDS:
-                    try:
-                        if await _send_test_to_admin(bot, parser, searches):
-                            _test_sent = True
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        log.exception("monitor: тест — необработанная ошибка")
 
                 for index, row in enumerate(searches):
                     search_id = row.get("search_id")
