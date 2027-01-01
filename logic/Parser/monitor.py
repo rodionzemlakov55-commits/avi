@@ -39,9 +39,8 @@ IP_ROTATE_URL и IP_ROTATE_API_TOKEN).
             (б) выдерживается пауза 30 сек перед ретраем get_page_html,
                 чтобы новый IP и свежая сессия «устоялись» на стороне
                 Avito.
-            Тайминг: refresh+save ≈ 10-30с + пауза 30с + ретрай 75-105с
-            ≈ 115-165с; PROCESS_TIMEOUT=900с должен вмещать даже
-            worst-case: listing 105с + ротация + enrich до 720с.
+            Восстановление ограничено таймаутами браузера, cookies и warmup;
+            общий PROCESS_TIMEOUT оставляет запас на повтор загрузки и enrich.
 """
 
 import asyncio
@@ -89,21 +88,20 @@ log = get_logger(__name__)
 #
 # ВАЖНО: таймауты и лимиты engine.py задаются здесь и передаются
 # в AvitoParser через ParserTimeouts. Значения согласованы:
-#   - LIST_GOTO 45 + SELECTOR 10 + WAIT 1.5 = 56.5 с < SCRAPE_TIMEOUT_MIN (75 с)
-#   - ITEM_GOTO 30 × (ITEM_MAX_RETRIES 1 + 1) = 60 с на карточку
-#   - ENRICH_MAX_PER_CYCLE 10 × 64 с ≈ 640 с < ENRICH_BUDGET_SEC 720 с
-#   - ENRICH_BUDGET_SEC 720 + LISTING 105 + overhead ≈ 900 с = PROCESS_TIMEOUT
+#   - LIST_GOTO 60 + SELECTOR 15 + WAIT 2 = 77 с
+#   - ITEM_GOTO 45 × (ITEM_MAX_RETRIES 1 + 1) = до 90 с на карточку
+#   - ENRICH_MAX_PER_CYCLE 10 ограничен ENRICH_BUDGET_SEC = 720 с
+#   - PROCESS_TIMEOUT = 1900 с оставляет запас на listing, recovery и enrich
 #
-# [PATCH 13] Ротация + refresh + пауза 30с + ретрай добавляют к listing
-# ~115-165 с. Worst-case (429→ротация→успешный ретрай→enrich) может
-# превысить PROCESS_TIMEOUT=900с — при необходимости поднять
-# PROCESS_TIMEOUT до 1100-1200с в CONFIG или уменьшить ENRICH_BUDGET_SEC.
+# [PATCH 13] Ротация + refresh + пауза 30с + ретрай входят в общий
+# PROCESS_TIMEOUT; каждый этап восстановления дополнительно ограничен
+# отдельным таймаутом, чтобы зависший Camoucat не держал цикл бесконечно.
 
 HEADLESS = True
 AVITO_TZ = ZoneInfo("Europe/Moscow")
 
-# Жёсткое правило: всегда 20 минут, без расширения age_window.
-MIN_AGE_SEC = 1200
+# Окно новизны: принимаем объявления не старше 30 минут.
+MIN_AGE_SEC = 1800
 SEEN_LIMIT = max(1, int(MONITOR_SEEN_LIMIT))
 
 SEARCH_PAUSE_MIN = max(int(MONITOR_SEARCH_PAUSE_SEC), 105)
@@ -116,11 +114,11 @@ WARMUP_MIN = 5
 WARMUP_MAX = 30
 
 # Camoucat-таймаут вокруг engine.get_page_html.
-SCRAPE_TIMEOUT_MIN = max(int(MONITOR_SCRAPE_TIMEOUT_SEC), 75)
+SCRAPE_TIMEOUT_MIN = max(int(MONITOR_SCRAPE_TIMEOUT_SEC), 220)
 SCRAPE_TIMEOUT_MAX = SCRAPE_TIMEOUT_MIN + 30
 
 # [PATCH 9] Внешний бюджет на весь поиск (включая enrich).
-PROCESS_TIMEOUT = 900
+PROCESS_TIMEOUT = 1900
 
 PROXY_POOL_LIMIT = 10
 PROXY_FALLBACK_ATTEMPTS = 1
@@ -138,11 +136,20 @@ NO_DATE_TTL_SEC = 1800  # 30 мин
 # ТАЙМАУТЫ ENGINE.PY (передаются в ParserTimeouts)
 # ============================================================
 
-LIST_GOTO_TIMEOUT_MS = 45_000
-LIST_SELECTOR_TIMEOUT_MS = 10_000
-LIST_FALLBACK_WAIT_MS = 1_500
+# Увеличены только таймауты загрузки/восстановления браузера и страниц.
+BROWSER_START_TIMEOUT_SEC = 60.0
+CONTEXT_CREATE_TIMEOUT_SEC = 25.0
+PAGE_CREATE_TIMEOUT_SEC = 20.0
+PAGE_ROUTE_TIMEOUT_SEC = 10.0
+BROWSER_CLOSE_TIMEOUT_SEC = 15.0
+COOKIE_RELOAD_TIMEOUT_SEC = 30.0
+SESSION_WARMUP_TIMEOUT_SEC = 150.0
 
-ITEM_GOTO_TIMEOUT_MS = 30_000
+LIST_GOTO_TIMEOUT_MS = 60_000
+LIST_SELECTOR_TIMEOUT_MS = 15_000
+LIST_FALLBACK_WAIT_MS = 2_000
+
+ITEM_GOTO_TIMEOUT_MS = 45_000
 ITEM_MAX_RETRIES = 1
 ITEM_BASE_DELAY_SEC = 2.0
 ITEM_BACKOFF_JITTER_SEC = 1.5
@@ -795,6 +802,24 @@ def _get_backup_proxy(
 # ============================================================
 
 
+async def _save_parser_cookies(parser: AvitoParser) -> bool:
+    """Persist fresh cookies after an IP rotation that happened during enrich."""
+    try:
+        fresh = await asyncio.wait_for(
+            _get_fresh_cookies(parser),
+            timeout=COOKIE_RELOAD_TIMEOUT_SEC,
+        )
+        if not fresh:
+            log.warning("monitor: нет свежих cookies для сохранения после enrich")
+            return False
+        return await _save_cookies(fresh)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("monitor: не удалось сохранить cookies после enrich-ротации")
+        return False
+
+
 async def _load_cookies(parser: AvitoParser) -> int:
     try:
         cookies = load_cookies()
@@ -852,6 +877,13 @@ def _build_timeouts() -> ParserTimeouts:
         enrich_penalty_decay_sec=ENRICH_PENALTY_DECAY_SEC,
         enrich_max_rotations=ENRICH_MAX_ROTATIONS,
         enrich_rotation_wait_sec=ENRICH_ROTATION_WAIT_SEC,
+        browser_start_timeout_sec=BROWSER_START_TIMEOUT_SEC,
+        context_create_timeout_sec=CONTEXT_CREATE_TIMEOUT_SEC,
+        page_create_timeout_sec=PAGE_CREATE_TIMEOUT_SEC,
+        page_route_timeout_sec=PAGE_ROUTE_TIMEOUT_SEC,
+        browser_close_timeout_sec=BROWSER_CLOSE_TIMEOUT_SEC,
+        cookie_reload_timeout_sec=COOKIE_RELOAD_TIMEOUT_SEC,
+        session_warmup_timeout_sec=SESSION_WARMUP_TIMEOUT_SEC,
     )
 
 
@@ -862,10 +894,17 @@ async def _create_parser(proxy: str | None) -> AvitoParser:
         timeouts=_build_timeouts(),
         rotate_ip_callback=_rotate_ip_on_429,
         reload_cookies_callback=_load_cookies,
+        save_cookies_callback=_save_parser_cookies,
     )
     try:
-        await parser.start()
-        await _load_cookies(parser)
+        await asyncio.wait_for(
+            parser.start(),
+            timeout=BROWSER_START_TIMEOUT_SEC + CONTEXT_CREATE_TIMEOUT_SEC + 5.0,
+        )
+        await asyncio.wait_for(
+            _load_cookies(parser),
+            timeout=COOKIE_RELOAD_TIMEOUT_SEC,
+        )
         return parser
     except Exception:
         try:
@@ -895,12 +934,25 @@ def _parser_alive(parser: AvitoParser | None) -> bool:
     if parser is None:
         return False
     ctx = getattr(parser, "context", None)
-    if ctx is None:
+    browser = getattr(parser, "browser", None)
+    if ctx is None or browser is None:
         return False
     try:
-        return not ctx.is_closed()
+        if ctx.is_closed():
+            return False
     except Exception:
         return False
+    # Playwright Browser exposes is_connected(); проверяем его тоже,
+    # потому что один только context.is_closed() не всегда выявляет
+    # потерю browser process/transport.
+    is_connected = getattr(browser, "is_connected", None)
+    if callable(is_connected):
+        try:
+            if not is_connected():
+                return False
+        except Exception:
+            return False
+    return True
 
 
 # ============================================================
@@ -909,48 +961,60 @@ def _parser_alive(parser: AvitoParser | None) -> bool:
 
 
 async def _refresh_session_after_rotation(parser: AvitoParser) -> bool:
-    """Перезапускает браузер и получает свежую сессию Avito для нового IP.
+    """Восстанавливает браузер и свежую сессию после смены IP.
 
-    Порядок важен:
-        1) close() — рвём старый context с cookies старого IP;
-        2) start() — новый Camoucat (новый fingerprint);
-        3) _load_cookies — cookies.json (там ещё старые cssid/pow_*);
-        4) _clear_stale_session_cookies — выкидываем привязанные к IP;
-        5) _warmup_fresh_session — Avito выдаёт новые Set-Cookie;
-        6) [PATCH 13] свежие cookies из browser context → cookies.json.
-
-    Возвращает True, если браузер перезапущен, страница готова
-    к ретраю и свежие session cookies получены.
-    False — ретраить нельзя, надо останавливать цикл.
-
-    [PATCH 11] Раньше возвращала True даже при неудачном warmup,
-    и _retry_after_rotation шёл в get_page_html на возможно уже
-    мёртвом context → TargetClosedError: BrowserContext.new_page.
-    Теперь при not warmed возвращаем False.
-
-    [PATCH 13] Раньше свежие cookies после warmup жили только в
-    browser context и терялись при следующем пересоздании parser
-    (PATCH 12) — _load_cookies снова грузил cookies.json со старым
-    fingerprint, и ретрай/следующий поиск снова ловил 429.
-    Теперь после warmup сохраняем свежие cookies на диск.
+    Каждый потенциально зависающий шаг ограничен таймаутом. Свежие
+    session cookies по-прежнему обязательны: без них повторный запрос
+    не выполняется.
     """
     try:
-        await parser.close()
-        await parser.start()
-        await _load_cookies(parser)
+        restarted = await asyncio.wait_for(
+            parser._restart_browser(
+                "monitor: refresh after IP rotation",
+                reload_cookies=True,
+            ),
+            timeout=(
+                BROWSER_CLOSE_TIMEOUT_SEC * 2
+                + BROWSER_START_TIMEOUT_SEC
+                + CONTEXT_CREATE_TIMEOUT_SEC
+                + COOKIE_RELOAD_TIMEOUT_SEC
+                + 15.0
+            ),
+        )
+        if not restarted:
+            log.error(
+                "monitor: browser/context не восстановлен после ротации IP"
+            )
+            return False
 
-        # Чистим stale session cookies (cssid/pow_*/_avisc) — они
-        # привязаны к старому IP и вызовут 429 на первом же запросе.
+        # Удаляем cookies, привязанные к старому IP.
         try:
-            await parser._clear_stale_session_cookies()
+            await asyncio.wait_for(
+                parser._clear_stale_session_cookies(),
+                timeout=COOKIE_RELOAD_TIMEOUT_SEC,
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception:
             log.exception(
                 "monitor: ошибка _clear_stale_session_cookies после ротации",
             )
 
-        # Warmup: даём браузеру получить новые session cookies для нового IP.
+        # Warmup имеет собственный внутренний retry на TargetClosedError.
         try:
-            warmed = await parser._warmup_fresh_session()
+            warmed = await asyncio.wait_for(
+                parser._warmup_fresh_session(),
+                timeout=(
+                    SESSION_WARMUP_TIMEOUT_SEC * 2
+                    + BROWSER_START_TIMEOUT_SEC
+                    + CONTEXT_CREATE_TIMEOUT_SEC
+                    + COOKIE_RELOAD_TIMEOUT_SEC
+                    + BROWSER_CLOSE_TIMEOUT_SEC * 2
+                    + 10.0
+                ),
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception:
             warmed = False
             log.exception("monitor: ошибка _warmup_fresh_session после ротации")
@@ -962,18 +1026,18 @@ async def _refresh_session_after_rotation(parser: AvitoParser) -> bool:
             )
             return False
 
-        # [PATCH 13] Свежие cookies из браузерного context → cookies.json.
-        # Иначе следующий _load_cookies (после PATCH 12 recreation или
-        # в новом цикле) снова загрузит старые cssid/pow_* и вернёт 429.
+        # Сохраняем именно cookies из нового browser context.
         try:
-            fresh = await _get_fresh_cookies(parser)
+            fresh = await asyncio.wait_for(
+                _get_fresh_cookies(parser),
+                timeout=COOKIE_RELOAD_TIMEOUT_SEC,
+            )
             if fresh:
                 saved = await _save_cookies(fresh)
                 if not saved:
                     log.warning(
                         "monitor: свежие cookies получены (%d), но "
-                        "не сохранены в cookies.json — следующий "
-                        "_load_cookies снова загрузит старьё",
+                        "не сохранены в cookies.json",
                         len(fresh),
                     )
             else:
@@ -981,14 +1045,22 @@ async def _refresh_session_after_rotation(parser: AvitoParser) -> bool:
                     "monitor: после warmup не удалось получить cookies "
                     "из browser context — cookies.json остался старым",
                 )
+        except asyncio.CancelledError:
+            raise
         except Exception:
             log.exception(
                 "monitor: ошибка сохранения свежих cookies после warmup",
             )
 
+        if not _parser_alive(parser):
+            log.error(
+                "monitor: после warmup браузер/контекст снова недоступен"
+            )
+            return False
+
         log.info(
             "monitor: сессия обновлена после ротации IP "
-            "(браузер перезапущен, cookies перезагружены, cookies.json обновлён)",
+            "(браузер перезапущен, cookies обновлены и сохранены)",
         )
         return True
 
@@ -1029,7 +1101,23 @@ async def _fetch_items(
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
-        log.warning("monitor: поиск %s — таймаут получения HTML", search_id)
+        log.warning(
+            "monitor: поиск %s — таймаут получения HTML; "
+            "закрываю зависший parser для пересоздания перед следующим поиском",
+            search_id,
+        )
+        try:
+            await asyncio.wait_for(
+                parser.close(),
+                timeout=BROWSER_CLOSE_TIMEOUT_SEC * 2 + 5.0,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception(
+                "monitor: не удалось закрыть зависший parser поиска %s",
+                search_id,
+            )
         return FETCH_NETWORK_ERROR, None
     except Exception as exc:
         status = _exception_status(exc)
@@ -1194,9 +1282,21 @@ async def _retry_after_rotation(
         raise
     except asyncio.TimeoutError:
         log.warning(
-            "monitor: поиск %s — ретрай после ротации: таймаут HTML",
+            "monitor: поиск %s — ретрай после ротации: таймаут HTML; "
+            "закрываю parser для безопасного пересоздания",
             search_id,
         )
+        try:
+            await asyncio.wait_for(
+                parser.close(),
+                timeout=BROWSER_CLOSE_TIMEOUT_SEC * 2 + 5.0,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception(
+                "monitor: не удалось закрыть parser после таймаута ретрая",
+            )
         return FETCH_NETWORK_ERROR, None
     except Exception:
         log.exception(
@@ -1491,7 +1591,7 @@ async def _enrich_candidates(
 
 
 # ============================================================
-# НОВИЗНА, published_at И ЛИМИТ 1200 СЕКУНД
+# НОВИЗНА, published_at И ЛИМИТ 1800 СЕКУНД (30 МИНУТ)
 # ============================================================
 
 
