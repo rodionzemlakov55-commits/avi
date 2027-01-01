@@ -38,6 +38,11 @@ IP_ROTATE_URL и IP_ROTATE_API_TOKEN).
             чистка stale-cookies, warmup) и один ретрай get_page_html.
             Раньше ротация срабатывала, но ретрая не было — цикл
             останавливался с паузой ~11 минут, хотя IP уже был свежий.
+[PATCH SAVE] _save_cookies сохраняет свежие cookies после успешного
+            warmup (ротация IP). Раньше новые cssid/pow_solved/_avisc
+            терялись при следующем рестарте — _load_cookies подтягивал
+            старые, _clear_stale_session_cookies их выкидывал, и Avito
+            снова отдавал 429. Теперь свежие cookies переживают рестарт.
 """
 
 import asyncio
@@ -553,6 +558,61 @@ async def _load_cookies(parser: AvitoParser) -> int:
         return 0
 
 
+# ============================================================
+# [PATCH SAVE] СОХРАНЕНИЕ СВЕЖИХ COOKIES
+# ============================================================
+
+
+async def _save_cookies(parser: AvitoParser) -> bool:
+    """Сохраняет cookies текущей сессии в cookies.json.
+
+    Вызывается из engine.py после успешного warmup (ротация IP):
+    свежие cssid/pow_solved/_avisc должны пережить следующий рестарт,
+    иначе _load_cookies подтянет старые, _clear_stale_session_cookies
+    их выкинет, и Avito снова отдаст 429.
+
+    Требует функцию save_cookies в модуле .cookies (см. комментарий ниже).
+    """
+    try:
+        context = getattr(parser, "context", None)
+        if context is None:
+            log.warning("monitor: save_cookies — context отсутствует")
+            return False
+
+        cookies = await context.cookies()
+        if not cookies:
+            log.warning("monitor: save_cookies — cookies пусты")
+            return False
+
+        # Ищем функцию сохранения в модуле .cookies.
+        # Если её нет — надо добавить (простейшая реализация ниже в ответе).
+        try:
+            from .cookies import save_cookies as save_cookies_fn
+        except ImportError:
+            log.error(
+                "monitor: save_cookies — в модуле .cookies нет функции "
+                "save_cookies; свежие cookies не сохраняются в файл",
+            )
+            return False
+
+        result = save_cookies_fn(cookies)
+        if inspect.isawaitable(result):
+            await result
+
+        fingerprint = _cookies_fingerprint(cookies)
+        log.info(
+            "monitor: cookies сохранены в cookies.json: %d (fingerprint=%s)",
+            len(cookies),
+            fingerprint,
+        )
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("monitor: ошибка сохранения cookies в cookies.json")
+        return False
+
+
 def _build_timeouts() -> ParserTimeouts:
     return ParserTimeouts(
         list_goto_timeout_ms=LIST_GOTO_TIMEOUT_MS,
@@ -582,6 +642,7 @@ async def _create_parser(proxy: str | None) -> AvitoParser:
         timeouts=_build_timeouts(),
         rotate_ip_callback=_rotate_ip_on_429,
         reload_cookies_callback=_load_cookies,
+        save_cookies_callback=_save_cookies,      # [PATCH SAVE]
     )
     try:
         await parser.start()
@@ -617,7 +678,8 @@ async def _refresh_session_after_rotation(parser: AvitoParser) -> bool:
         2) start() — новый Camoucat (новый fingerprint);
         3) _load_cookies — cookies.json (там ещё старые cssid/pow_*);
         4) _clear_stale_session_cookies — выкидываем привязанные к IP;
-        5) _warmup_fresh_session — Avito выдаёт новые Set-Cookie.
+        5) _warmup_fresh_session — Avito выдаёт новые Set-Cookie
+           и _save_fresh_cookies сохраняет их в cookies.json.
 
     Возвращает True, если браузер перезапущен и страница готова
     к ретраю. False — ретраить нельзя, надо останавливать цикл.
@@ -637,6 +699,8 @@ async def _refresh_session_after_rotation(parser: AvitoParser) -> bool:
             )
 
         # Warmup: даём браузеру получить новые session cookies для нового IP.
+        # Внутри _warmup_fresh_session после успеха сохраняет cookies в файл
+        # через _save_cookies (см. engine.py).
         try:
             warmed = await parser._warmup_fresh_session()
         except Exception:
@@ -651,7 +715,7 @@ async def _refresh_session_after_rotation(parser: AvitoParser) -> bool:
         else:
             log.info(
                 "monitor: сессия обновлена после ротации IP "
-                "(браузер перезапущен, cookies перезагружены)",
+                "(браузер перезапущен, cookies перезагружены и сохранены)",
             )
         return True
 
@@ -813,7 +877,8 @@ async def _retry_after_rotation(
         return None
 
     # 2. Refresh сессии: перезапуск браузера, перезагрузка cookies,
-    #    чистка stale-cookies, warmup свежей сессии Avito.
+    #    чистка stale-cookies, warmup свежей сессии Avito
+    #    + сохранение свежих cookies в cookies.json.
     refreshed = await _refresh_session_after_rotation(parser)
     if not refreshed:
         log.error(
