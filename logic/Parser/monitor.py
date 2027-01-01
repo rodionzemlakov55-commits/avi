@@ -15,15 +15,15 @@ IP_ROTATE_URL и IP_ROTATE_API_TOKEN).
 одно тестовое объявление из первой ссылки — без записи в БД
 и без create_notification.
 
-[PATCH 1 — ИЗМЕНЕНО] Вся память «что уже видели» — в PostgreSQL
-    (таблица notifications + searches.baseline_at). In-memory
-    _seen / _last_check / _pending_no_date удалены.
-    Baseline = первый обход search_id (baseline_at IS NULL):
-      → все item_ids пишутся в notifications (пустые title/price/url)
-        через mark_baseline(), НИЧЕГО НЕ ОТПРАВЛЯЕТСЯ.
-    Delta = baseline_at IS NOT NULL:
-      → filter_new_candidates() отсекает всё, что уже в notifications;
-      → кандидаты идут в enrich (1 раз, не упорно) и отправку.
+[PATCH 1 — ИЗМЕНЕНО] Вся память «что уже видели» хранится в PostgreSQL
+    только в таблице notifications. In-memory _seen / _last_check /
+    _pending_no_date удалены.
+    Baseline = первый успешный обход search_id, для которого в
+      notifications ещё нет записей: все item_ids записываются без
+      отправки. Если объявлений нет, записывается служебный маркер.
+    Delta = в notifications уже есть записи:
+      → filter_new_candidates() отсекает уже обработанные объявления;
+      → новые кандидаты идут в enrich и отправку.
     Карточки без published_at: enrich 1 раз, потом отправка как новое
     (в БД нет → отправить; есть → skip).
     Порядок отправки: create_notification (reserve) → send_new_item.
@@ -277,9 +277,10 @@ _stats = {
     "rate_limit_events": 0,
 }
 
-# [PATCH 1] Вся память «seen» перенесена в PostgreSQL:
-#   - notifications         — «уже обработано» (baseline + sent)
-#   - searches.baseline_at  — флаг «baseline уже был»
+# [PATCH 1] Вся память «seen» хранится в notifications:
+#   - реальные avito_id — обработанные / отправленные объявления;
+#   - служебный маркер — пустой первоначальный обход.
+# Отдельный флаг в searches не используется.
 # In-memory состояние удалено. Здесь только счётчики и sticky-состояние.
 
 _sticky_proxy: str | None = None
@@ -1323,16 +1324,16 @@ async def _process_search(
 
     # --- baseline check (DB) ---
     try:
-        baseline = await porster.get_search_baseline(search_id)
+        baseline = await porster.has_search_baseline(search_id)
     except Exception:
         log.exception(
-            "monitor: поиск %s — ошибка get_search_baseline",
+            "monitor: поиск %s — ошибка has_search_baseline",
             search_id,
         )
         return FETCH_ERROR
 
-    if baseline is None:
-        # [PATCH 2] BASELINE: первый обход этого search_id.
+    if not baseline:
+        # BASELINE: первый успешный обход этого search_id.
         # Запоминаем ВСЁ в notifications, НИЧЕГО НЕ ОТПРАВЛЯЕМ.
         # Новая ссылка (новый search_id) тоже сначала проходит baseline.
         try:
@@ -1345,9 +1346,11 @@ async def _process_search(
             return FETCH_ERROR
 
         log.info(
-            "monitor: поиск %s — BASELINE: запомнено %d в notifications; "
-            "отправка начнётся со следующего цикла",
+            "monitor: поиск %s — BASELINE завершён: объявлений в выдаче %d, "
+            "записей добавлено в notifications %d; отправка новых начнётся "
+            "со следующего цикла",
             search_id,
+            len(all_ids),
             added,
         )
         return FETCH_OK
