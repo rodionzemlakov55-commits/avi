@@ -112,6 +112,15 @@ class ParserTimeouts:
     enrich_max_rotations: int = 3
     enrich_rotation_wait_sec: float = 30.0
 
+    # Таймауты жизненного цикла браузера и восстановления сессии.
+    browser_start_timeout_sec: float = 60.0
+    context_create_timeout_sec: float = 25.0
+    page_create_timeout_sec: float = 20.0
+    page_route_timeout_sec: float = 10.0
+    browser_close_timeout_sec: float = 15.0
+    cookie_reload_timeout_sec: float = 30.0
+    session_warmup_timeout_sec: float = 150.0
+
 
 class AvitoParser:
     """
@@ -137,12 +146,14 @@ class AvitoParser:
         timeouts: ParserTimeouts | None = None,
         rotate_ip_callback: Callable[..., Any] | None = None,
         reload_cookies_callback: Callable[..., Any] | None = None,
+        save_cookies_callback: Callable[..., Any] | None = None,
     ):
         self.proxy = proxy
         self.headless = headless
         self.timeouts = timeouts or ParserTimeouts()
         self.rotate_ip_callback = rotate_ip_callback
         self.reload_cookies_callback = reload_cookies_callback
+        self.save_cookies_callback = save_cookies_callback
 
         self.browser_manager = None
         self.browser = None
@@ -152,6 +163,10 @@ class AvitoParser:
 
         # [PATCH 4] отпечаток cookies для логов monitor'а
         self._monitor_cookies_fingerprint: str | None = None
+
+        # Не допускаем параллельного close/start при одновременных
+        # признаках TargetClosed в разных участках парсера.
+        self._recovery_lock = asyncio.Lock()
 
     # ========================================================
     # PROXY
@@ -192,40 +207,40 @@ class AvitoParser:
     # START BROWSER
     # ========================================================
 
-    async def start(self) -> None:
-        # [PATCH START] Проверяем, что context не просто существует,
-        # а ещё и жив. Раньше `if self.browser and self.context: return`
-        # пропускал старт при уже закрытом context → дальше new_page()
-        # падал TargetClosedError.
-        context_alive = False
-        if self.context is not None:
+    def _browser_context_alive(self) -> bool:
+        """Проверяет одновременно Browser connection и BrowserContext."""
+        if self.browser is None or self.context is None:
+            return False
+        try:
+            if self.context.is_closed():
+                return False
+        except Exception:
+            return False
+        is_connected = getattr(self.browser, "is_connected", None)
+        if callable(is_connected):
             try:
-                context_alive = not self.context.is_closed()
+                if not is_connected():
+                    return False
             except Exception:
-                context_alive = False
+                return False
+        return True
 
-        if self.browser and self.context and context_alive:
+    async def start(self) -> None:
+        if self._browser_context_alive():
             return
 
-        # Что-то из browser/context/manager осталось от упавшего
-        # предыдущего запуска — чистим, иначе новый контекст
-        # будет работать со старым "мусором".
         if (
             self.context is not None
             or self.browser is not None
             or self.browser_manager is not None
         ):
             log.warning(
-                "AvitoParser: start() — незакрытое состояние "
-                "(context=%s browser=%s manager=%s), закрываю",
-                bool(self.context),
-                bool(self.browser),
-                bool(self.browser_manager),
+                "AvitoParser: start() — найдено нездоровое старое состояние; "
+                "полностью закрываю его перед новым запуском",
             )
             await self.close()
 
         log.info("AvitoParser: запускаю Camoucat")
-
         self.browser_manager = AsyncCamoucat(
             headless=self.headless,
             humanize=True,
@@ -236,57 +251,86 @@ class AvitoParser:
         )
 
         try:
-            self.browser = await self.browser_manager.__aenter__()
-
-            self.context = await self.browser.new_context(
-                viewport={
-                    "width": 1920,
-                    "height": 1080,
-                },
-                locale="ru-RU",
-                timezone_id="Europe/Moscow",
+            self.browser = await asyncio.wait_for(
+                self.browser_manager.__aenter__(),
+                timeout=self.timeouts.browser_start_timeout_sec,
             )
-
+            self.context = await asyncio.wait_for(
+                self.browser.new_context(
+                    viewport={"width": 1920, "height": 1080},
+                    locale="ru-RU",
+                    timezone_id="Europe/Moscow",
+                ),
+                timeout=self.timeouts.context_create_timeout_sec,
+            )
+            if not self._browser_context_alive():
+                raise RuntimeError(
+                    "Camoucat стартовал, но browser/context сразу недоступен"
+                )
             log.info("AvitoParser: Camoucat запущен")
 
+        except asyncio.CancelledError:
+            await asyncio.shield(self.close())
+            raise
         except Exception:
             log.exception("AvitoParser: ошибка запуска браузера")
             await self.close()
             raise
 
-    # ========================================================
-    # CLOSE BROWSER
-    # ========================================================
-
     async def close(self) -> None:
         log.info("AvitoParser: закрываю браузер")
 
-        if self.context:
-            try:
-                await self.context.close()
-            except Exception:
-                log.exception(
-                    "AvitoParser: ошибка закрытия контекста"
-                )
-            finally:
-                self.context = None
+        context = self.context
+        manager = self.browser_manager
+        self.context = None
+        self.browser_manager = None
+        self.browser = None
 
-        if self.browser_manager:
+        if context is not None:
             try:
-                await self.browser_manager.__aexit__(
-                    None,
-                    None,
-                    None,
+                await asyncio.wait_for(
+                    context.close(),
+                    timeout=self.timeouts.browser_close_timeout_sec,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                log.exception(
-                    "AvitoParser: ошибка закрытия Camoucat"
+                log.exception("AvitoParser: ошибка/таймаут закрытия контекста")
+
+        if manager is not None:
+            try:
+                await asyncio.wait_for(
+                    manager.__aexit__(None, None, None),
+                    timeout=self.timeouts.browser_close_timeout_sec,
                 )
-            finally:
-                self.browser_manager = None
-                self.browser = None
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("AvitoParser: ошибка/таймаут закрытия Camoucat")
 
         log.info("AvitoParser: браузер закрыт")
+
+    async def _restart_browser(self, reason: str, reload_cookies: bool = True) -> bool:
+        """Один контролируемый перезапуск с восстановлением cookies."""
+        async with self._recovery_lock:
+            log.warning("AvitoParser: перезапуск браузера для восстановления: %s", reason)
+            try:
+                await self.close()
+                await self.start()
+                if reload_cookies:
+                    await self._reload_cookies()
+                if not self._browser_context_alive():
+                    raise RuntimeError("browser/context недоступен после restart")
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("AvitoParser: восстановление браузера не удалось (%s)", reason)
+                try:
+                    await self.close()
+                except Exception:
+                    log.exception("AvitoParser: дополнительная ошибка close после failed restart")
+                return False
 
     # ========================================================
     # LOAD COOKIES
@@ -441,97 +485,112 @@ class AvitoParser:
     # ========================================================
 
     async def _warmup_fresh_session(self) -> bool:
-        """После ротации IP: получить свежие session cookies с Avito.
-
-        Заходит на главную, ждёт пока браузерный JS решит PoW
-        и Avito выдаст Set-Cookie (cssid/pow_solved/_avisc) для
-        нового IP. Если главная не триггерит — fallback на листинг.
-
-        Возвращает True, если свежие session cookies получены.
-        """
-        if self.context is None:
-            return False
-
-        page = await self._new_enrich_page()
-        if page is None:
-            return False
-
+        """Получает свежие session cookies; при TargetClosed делает один restart/retry."""
         async def _has_fresh_session() -> bool:
             try:
-                cookies = await self.context.cookies()
+                cookies = await asyncio.wait_for(
+                    self.context.cookies(),
+                    timeout=self.timeouts.cookie_reload_timeout_sec,
+                )
             except Exception:
                 return False
-            names = {
-                c.get("name")
-                for c in cookies
-            }
+            names = {c.get("name") for c in cookies}
             return bool(names & _FRESH_SESSION_COOKIE_NAMES)
 
-        try:
-            # 1. Главная — лёгкая страница, минимальный риск 429.
-            await page.goto(
-                "https://www.avito.ru/",
-                wait_until="domcontentloaded",
-                timeout=self.timeouts.list_goto_timeout_ms,
-            )
+        for attempt in range(2):
+            page = await self._new_enrich_page()
+            if page is None:
+                if attempt == 0 and await self._restart_browser(
+                    "warmup: не удалось создать page", reload_cookies=True
+                ):
+                    continue
+                return False
 
-            # Поллинг до 15 с — PoW решается не мгновенно.
-            for i in range(15):
-                if await _has_fresh_session():
-                    log.info(
-                        "AvitoParser: warmup — свежие session cookies "
-                        "получены с главной за %d с",
-                        i + 1,
-                    )
-                    return True
-                await page.wait_for_timeout(1000)
+            async def _warmup_page() -> bool:
+                await page.goto(
+                    "https://www.avito.ru/",
+                    wait_until="domcontentloaded",
+                    timeout=self.timeouts.list_goto_timeout_ms,
+                )
+                for i in range(15):
+                    if await _has_fresh_session():
+                        log.info(
+                            "AvitoParser: warmup — свежие session cookies "
+                            "получены с главной за %d с",
+                            i + 1,
+                        )
+                        return True
+                    await page.wait_for_timeout(1000)
 
-            # 2. Fallback: листинг (более защищённый endpoint,
-            #    точно триггерит PoW).
-            log.warning(
-                "AvitoParser: warmup — главная не дала session cookies, "
-                "пробую листинг",
-            )
-            await page.goto(
-                "https://www.avito.ru/all/odezhda_obuv_aksessuary"
-                "?q=test&s=104",
-                wait_until="domcontentloaded",
-                timeout=self.timeouts.list_goto_timeout_ms,
-            )
+                log.warning(
+                    "AvitoParser: warmup — главная не дала session cookies, "
+                    "пробую листинг",
+                )
+                await page.goto(
+                    "https://www.avito.ru/all/odezhda_obuv_aksessuary?q=test&s=104",
+                    wait_until="domcontentloaded",
+                    timeout=self.timeouts.list_goto_timeout_ms,
+                )
+                for i in range(10):
+                    if await _has_fresh_session():
+                        log.info(
+                            "AvitoParser: warmup — свежие session cookies "
+                            "получены с листинга за %d с",
+                            i + 1,
+                        )
+                        return True
+                    await page.wait_for_timeout(1000)
 
-            for i in range(10):
-                if await _has_fresh_session():
-                    log.info(
-                        "AvitoParser: warmup — свежие session cookies "
-                        "получены с листинга за %d с",
-                        i + 1,
-                    )
-                    return True
-                await page.wait_for_timeout(1000)
+                cookies = await asyncio.wait_for(
+                    self.context.cookies(),
+                    timeout=self.timeouts.cookie_reload_timeout_sec,
+                )
+                names = sorted({c.get("name") for c in cookies})
+                log.warning(
+                    "AvitoParser: warmup — session cookies не получены. "
+                    "Есть (%d): %s",
+                    len(cookies),
+                    names,
+                )
+                return False
 
-            # Не получили — логируем что есть.
-            cookies = await self.context.cookies()
-            names = sorted({
-                c.get("name")
-                for c in cookies
-            })
-            log.warning(
-                "AvitoParser: warmup — session cookies не получены. "
-                "Есть (%d): %s",
-                len(cookies),
-                names,
-            )
-            return False
-
-        except Exception:
-            log.exception("AvitoParser: warmup fresh session failed")
-            return False
-
-        finally:
             try:
-                await page.close()
-            except Exception:
-                pass
+                # _new_enrich_page мог восстановить browser/context и перечитать
+                # старые cookies.json; очищаем IP-bound cookies в текущем context
+                # перед warmup, чтобы не принять старую сессию за свежую.
+                await asyncio.wait_for(
+                    self._clear_stale_session_cookies(),
+                    timeout=self.timeouts.cookie_reload_timeout_sec,
+                )
+                return await asyncio.wait_for(
+                    _warmup_page(),
+                    timeout=self.timeouts.session_warmup_timeout_sec,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                recoverable = (
+                    self._is_target_closed_error(exc)
+                    or isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+                )
+                if attempt == 0 and recoverable:
+                    log.warning(
+                        "AvitoParser: warmup получил закрытый target/timeout — "
+                        "перезапускаю браузер и повторяю один раз",
+                    )
+                    if await self._restart_browser(
+                        "warmup TargetClosed/timeout", reload_cookies=True
+                    ):
+                        continue
+                log.exception("AvitoParser: warmup fresh session failed")
+                return False
+            finally:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+
+        return False
 
     # ========================================================
     # RESOURCE BLOCKER (shared)
@@ -597,121 +656,89 @@ class AvitoParser:
         )
 
     async def _new_enrich_page(self):
-        """Создаёт новую page с блокировкой тяжёлых ресурсов."""
-        if not self.context:
+        """Создаёт page в проверенном живом контексте с таймаутом настройки route."""
+        page = await self._ensure_live_page()
+        if page is None:
             return None
         try:
-            page = await self.context.new_page()
-            await page.route(
-                "**/*", self._block_heavy_resources
+            await asyncio.wait_for(
+                page.route("**/*", self._block_heavy_resources),
+                timeout=self.timeouts.page_route_timeout_sec,
             )
             return page
+        except asyncio.CancelledError:
+            try:
+                await page.close()
+            except Exception:
+                pass
+            raise
         except Exception:
-            log.exception(
-                "AvitoParser: cannot create enrich page"
-            )
+            log.exception("AvitoParser: cannot configure enrich page")
+            try:
+                await page.close()
+            except Exception:
+                pass
             return None
 
     # ========================================================
-    # [PATCH ENSURE LIVE PAGE]
+    # TARGET CLOSED RECOVERY
     # ========================================================
 
     async def _ensure_live_page(self):
-        """Возвращает новую page в живом context.
+        """Создаёт страницу; при мёртвом Browser/Context перезапускает браузер один раз."""
+        for attempt in range(2):
+            if not self._browser_context_alive():
+                ok = await self._restart_browser(
+                    "browser/context отсутствует или закрыт",
+                    reload_cookies=True,
+                )
+                if not ok:
+                    return None
 
-        Если context отсутствует/закрыт или new_page падает
-        TargetClosedError — перезапускает браузер, перезагружает
-        cookies и пробует ещё раз. Возвращает None, если не вышло.
-        """
-        async def _try_new_page():
-            if self.context is None:
-                await self.start()
-            else:
-                try:
-                    closed = self.context.is_closed()
-                except Exception:
-                    closed = True
-                if closed:
-                    log.warning(
-                        "AvitoParser: context closed перед new_page — "
-                        "перезапускаю браузер",
-                    )
-                    await self.close()
-                    await self.start()
-
-            if self.context is None:
-                raise RuntimeError("context is None after start()")
-            return await self.context.new_page()
-
-        try:
-            return await _try_new_page()
-        except Exception as exc:
-            if not self._is_target_closed_error(exc):
+            try:
+                return await asyncio.wait_for(
+                    self.context.new_page(),
+                    timeout=self.timeouts.page_create_timeout_sec,
+                )
+            except asyncio.CancelledError:
                 raise
-            log.warning(
-                "AvitoParser: new_page failed target closed — "
-                "перезапускаю браузер и повторяю",
-            )
-            await self.close()
-            await self.start()
-            await self._reload_cookies()
-            try:
-                return await self.context.new_page()
-            except Exception:
-                log.exception(
-                    "AvitoParser: new_page failed even after restart",
+            except Exception as exc:
+                recoverable = (
+                    self._is_target_closed_error(exc)
+                    or isinstance(exc, (asyncio.TimeoutError, TimeoutError))
                 )
-                return None
+                if attempt == 0 and recoverable:
+                    log.warning(
+                        "AvitoParser: new_page не удался (%s) — "
+                        "перезапускаю браузер и повторяю",
+                        type(exc).__name__,
+                    )
+                    if await self._restart_browser(
+                        "new_page: target закрыт или timeout",
+                        reload_cookies=True,
+                    ):
+                        continue
+                if self._is_target_closed_error(exc):
+                    log.error("AvitoParser: new_page не удался даже после восстановления")
+                    return None
+                if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+                    log.error("AvitoParser: timeout создания новой page")
+                    return None
+                raise
+        return None
 
-    # [PATCH 2] После рестарта браузера context пустой — грузим cookies.
     async def _recreate_page_or_browser(self):
-        """
-        Пытается пересоздать page в текущем context.
-        Если context мёртв — закрывает и перезапускает браузер
-        и перезагружает cookies (иначе Avito отвечает 429).
-        """
-        # [PATCH RECREATE] Проверяем, что context не просто не None,
-        # а ещё и не закрыт. Раньше `_new_enrich_page()` возвращал
-        # None, после чего мы всё равно шли на restart — теперь
-        # корректно определяем "context dead" до попытки new_page.
-        context_alive = False
-        if self.context is not None:
-            try:
-                context_alive = not self.context.is_closed()
-            except Exception:
-                context_alive = False
+        """Сначала пробует новую page, затем при необходимости перезапускает Browser и cookies."""
+        page = await self._new_enrich_page()
+        if page is not None:
+            return page
 
-        if context_alive:
-            page = await self._new_enrich_page()
-            if page is not None:
-                return page
-
-        log.warning(
-            "AvitoParser: context dead - restarting browser"
-        )
-        try:
-            await self.close()
-            await self.start()
-
-            reloaded = await self._reload_cookies()
-            if reloaded:
-                log.info(
-                    "AvitoParser: cookies reloaded after "
-                    "browser restart: %d",
-                    reloaded,
-                )
-            else:
-                log.warning(
-                    "AvitoParser: no cookies reloaded after "
-                    "browser restart",
-                )
-
-            return await self._new_enrich_page()
-        except Exception:
-            log.exception(
-                "AvitoParser: cannot restart browser"
-            )
+        log.warning("AvitoParser: не удалось создать enrich page — перезапускаю browser/context")
+        if not await self._restart_browser(
+            "recreate enrich page", reload_cookies=True
+        ):
             return None
+        return await self._new_enrich_page()
 
     # ========================================================
     # IP ROTATION + COOKIES RELOAD
@@ -737,10 +764,24 @@ class AvitoParser:
                 result = await result
             rotated = bool(result)
             if rotated:
-                # Cookies привязаны к старому IP — чистим,
-                # чтобы Avito перевыдал их через Set-Cookie.
-                await self._clear_stale_session_cookies()
+                # Пытаемся удалить cookies старой сессии сразу. Если старый
+                # context уже умер, не теряем факт успешной ротации: полная
+                # очистка будет повторена после restart в recovery flow.
+                try:
+                    await asyncio.wait_for(
+                        self._clear_stale_session_cookies(),
+                        timeout=self.timeouts.cookie_reload_timeout_sec,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception(
+                        "AvitoParser: stale-cookie cleanup failed after rotation; "
+                        "повторю очистку после restart",
+                    )
             return rotated
+        except asyncio.CancelledError:
+            raise
         except Exception:
             log.exception(
                 "AvitoParser: rotate_ip_callback failed"
@@ -758,13 +799,34 @@ class AvitoParser:
         try:
             result = self.reload_cookies_callback(self)
             if inspect.isawaitable(result):
-                result = await result
+                result = await asyncio.wait_for(
+                    result,
+                    timeout=self.timeouts.cookie_reload_timeout_sec,
+                )
             return int(result or 0)
         except Exception:
             log.exception(
                 "AvitoParser: reload cookies failed"
             )
             return 0
+
+    async def _save_fresh_cookies(self) -> bool:
+        """Сохраняет cookies текущей сессии через callback monitor'а."""
+        if self.save_cookies_callback is None or self.context is None:
+            return False
+        try:
+            result = self.save_cookies_callback(self)
+            if inspect.isawaitable(result):
+                result = await asyncio.wait_for(
+                    result,
+                    timeout=self.timeouts.cookie_reload_timeout_sec,
+                )
+            return bool(result)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("AvitoParser: save fresh cookies failed")
+            return False
 
     # ========================================================
     # GET PAGE HTML
@@ -779,92 +841,102 @@ class AvitoParser:
         url: str,
         max_429_retries: int = 1,
     ) -> str | None:
-
         self.last_status = None
         t = self.timeouts
+        clean_url = clear_avito_url(url)
 
-        page = await self._ensure_live_page()
-        if page is None:
-            log.error(
-                "AvitoParser: get_page_html — cannot create live page | %s",
-                url,
-            )
-            return None
-
-        try:
-            await page.route(
-                "**/*",
-                self._block_heavy_resources,
-            )
-
-            clean_url = clear_avito_url(url)
-
-            for attempt in range(max_429_retries + 1):
-                response = await page.goto(
+        # Отдельный recovery retry нужен именно для закрытого Target/Page/Browser.
+        # HTTP 403/429/439 по-прежнему возвращаются вызывающему коду без обхода.
+        for recovery_attempt in range(2):
+            page = await self._ensure_live_page()
+            if page is None:
+                log.error(
+                    "AvitoParser: get_page_html — cannot create live page | %s",
                     clean_url,
-                    wait_until="domcontentloaded",
-                    timeout=t.list_goto_timeout_ms,
                 )
+                return None
 
-                if response:
-                    self.last_status = response.status
-
-                log.info(
-                    "AvitoParser: HTTP %s | %s (attempt %d/%d)",
-                    self.last_status,
-                    page.url,
-                    attempt + 1,
-                    max_429_retries + 1,
-                )
-
-                if self.last_status in (403, 429, 439):
-                    if attempt < max_429_retries:
-                        delay = 3.0 + random.uniform(0, 2.0)
-                        log.warning(
-                            "AvitoParser: HTTP %s — retry "
-                            "in %.1fs (attempt %d/%d)",
-                            self.last_status,
-                            delay,
-                            attempt + 1,
-                            max_429_retries + 1,
-                        )
-                        await asyncio.sleep(delay)
-                        continue
-                    break
-                break
-
-            if self.last_status not in (403, 429, 439):
-                try:
-                    await page.wait_for_selector(
-                        'div[data-marker="item"]',
-                        timeout=t.list_selector_timeout_ms,
-                    )
-                except Exception:
-                    await page.wait_for_timeout(
-                        t.list_fallback_wait_ms
-                    )
-
-            title = await page.title()
-
-            log.info(
-                "AvitoParser: заголовок страницы: %s",
-                title,
-            )
-
-            return await page.content()
-
-        except Exception:
-            log.exception(
-                "AvitoParser: ошибка загрузки страницы %s",
-                clean_url if "clean_url" in locals() else url,
-            )
-            return None
-
-        finally:
             try:
-                await page.close()
-            except Exception:
-                pass
+                await asyncio.wait_for(
+                    page.route("**/*", self._block_heavy_resources),
+                    timeout=t.page_route_timeout_sec,
+                )
+
+                for attempt in range(max_429_retries + 1):
+                    response = await page.goto(
+                        clean_url,
+                        wait_until="domcontentloaded",
+                        timeout=t.list_goto_timeout_ms,
+                    )
+                    if response:
+                        self.last_status = response.status
+
+                    log.info(
+                        "AvitoParser: HTTP %s | %s (attempt %d/%d)",
+                        self.last_status,
+                        page.url,
+                        attempt + 1,
+                        max_429_retries + 1,
+                    )
+
+                    if self.last_status in (403, 429, 439):
+                        if attempt < max_429_retries:
+                            delay = 3.0 + random.uniform(0, 2.0)
+                            log.warning(
+                                "AvitoParser: HTTP %s — retry in %.1fs "
+                                "(attempt %d/%d)",
+                                self.last_status,
+                                delay,
+                                attempt + 1,
+                                max_429_retries + 1,
+                            )
+                            await asyncio.sleep(delay)
+                            continue
+                        break
+                    break
+
+                if self.last_status not in (403, 429, 439):
+                    try:
+                        await page.wait_for_selector(
+                            'div[data-marker="item"]',
+                            timeout=t.list_selector_timeout_ms,
+                        )
+                    except Exception:
+                        # Если закрылась сама page, следующий wait_for_timeout
+                        # даст TargetClosed и попадёт в recovery ниже.
+                        await page.wait_for_timeout(t.list_fallback_wait_ms)
+
+                title = await page.title()
+                log.info("AvitoParser: заголовок страницы: %s", title)
+                return await page.content()
+
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if recovery_attempt == 0 and self._is_target_closed_error(exc):
+                    log.warning(
+                        "AvitoParser: TargetClosed при загрузке списка — "
+                        "перезапускаю browser/context, перезагружаю cookies и "
+                        "повторяю загрузку один раз | %s",
+                        clean_url,
+                    )
+                    self.last_status = None
+                    if await self._restart_browser(
+                        "get_page_html TargetClosed", reload_cookies=True
+                    ):
+                        continue
+                log.exception(
+                    "AvitoParser: ошибка загрузки страницы %s",
+                    clean_url,
+                )
+                return None
+            finally:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+
+        return None
 
     # ========================================================
     # TEXT CLEANING
@@ -1924,8 +1996,16 @@ class AvitoParser:
         if not items:
             return
 
-        if not self.context:
-            await self.start()
+        if not self._browser_context_alive():
+            if not await self._restart_browser(
+                "enrich_missing_dates: browser/context не запущен",
+                reload_cookies=True,
+            ):
+                log.error(
+                    "AvitoParser: enrich_missing_dates — не удалось восстановить browser/context; "
+                    "добор published_at для этого батча пропущен",
+                )
+                return
 
         t = self.timeouts
         if delay is None:
@@ -1948,6 +2028,14 @@ class AvitoParser:
         processed = 0
 
         page = await self._new_enrich_page()
+        if page is None:
+            page = await self._recreate_page_or_browser()
+        if page is None:
+            log.error(
+                "AvitoParser: enrich_missing_dates — page не создана после восстановления; "
+                "published_at останется не заполнен для этого батча",
+            )
+            return
 
         try:
             for item in items:
@@ -2081,38 +2169,46 @@ class AvitoParser:
                                 t.enrich_max_rotations,
                             )
 
-                            # Новый fingerprint + свежие cookies.
-                            restarted = False
-                            try:
-                                await self.close()
-                                await self.start()
-                                await self._reload_cookies()
-                                # [PATCH 3] cookies.json содержит старые
-                                # cssid/pow_* — они невалидны для нового IP.
-                                await self._clear_stale_session_cookies()
-
-                                # [PATCH A] Даём браузеру получить свежие
-                                # session cookies с Avito для нового IP.
-                                warmed = await self._warmup_fresh_session()
-                                if not warmed:
-                                    log.warning(
-                                        "AvitoParser: warmup не получил "
-                                        "свежие session cookies — "
-                                        "продолжаю со старыми (риск 429/439)",
-                                    )
-
-                                restarted = True
-                            except Exception:
-                                log.exception(
-                                    "AvitoParser: restart after rotation failed"
-                                )
-
+                            # Новый fingerprint + актуальные cookies через
+                            # единый механизм restart/reload, затем свежий warmup.
+                            restarted = await self._restart_browser(
+                                "enrich: IP rotated after consecutive 429",
+                                reload_cookies=True,
+                            )
                             if not restarted:
                                 log.error(
                                     "AvitoParser: cannot restart after rotation "
                                     "— aborting enrich batch",
                                 )
                                 raise RateLimitedDuringEnrich(status)
+
+                            try:
+                                await asyncio.wait_for(
+                                    self._clear_stale_session_cookies(),
+                                    timeout=t.cookie_reload_timeout_sec,
+                                )
+                                warmed = await self._warmup_fresh_session()
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                log.exception(
+                                    "AvitoParser: warmup after IP rotation failed"
+                                )
+                                warmed = False
+
+                            if not warmed:
+                                log.error(
+                                    "AvitoParser: fresh session was not obtained "
+                                    "after IP rotation — aborting enrich batch",
+                                )
+                                raise RateLimitedDuringEnrich(status)
+
+                            saved = await self._save_fresh_cookies()
+                            if not saved:
+                                log.warning(
+                                    "AvitoParser: fresh session cookies were not "
+                                    "persisted after enrich rotation"
+                                )
 
                             page = await self._new_enrich_page()
                             if page is None:
